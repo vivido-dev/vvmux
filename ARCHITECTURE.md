@@ -404,8 +404,8 @@ Fresh display admission enables new input; one producer then disconnects and its
 peer commits a real generic `UPDATE_NODE` and window move. The frozen old mux
 still accepts `stale` text under the identical final assertion. These are finite
 synthetic input/display checks, with no physical input or AppKit claim. Pane-side
-lease creation currently returns `UNSUPPORTED_PROFILE` (3), so leased source
-resume remains an adoption gap rather than a qualified mux path.
+lease creation returned `UNSUPPORTED_PROFILE` (3) at that checkpoint. The current pane presenter
+accepts root-issued session leases as described below.
 Actual mux input-lane evidence[^historical-3].
 A further actual-mux probe uses only the two original revision-one scenes through
 three focus changes and canonical input-lane replacement. Native host-produced
@@ -509,6 +509,22 @@ same-ID peer's pending request. The test then completes the peer's fresh Center.
 The earlier negative probe and API-only checkpoint remain historical evidence:
 Receipt gap[^historical-8],
 External outcome API[^historical-9].
+
+### Pane session leases
+
+The hidden server authenticates pane controllers against the pane root. An authenticated controller
+can reserve capacity for up to four child sessions and request up to ten seconds of disconnect grace.
+The controller session, context and lease ID identify an issuance. Activation matches the independent
+verifier, and resume checks the child's own prior session, generation and proof. A child does not
+receive further delegation capacity. Closing the controller retires its children. A replaced
+foreground attachment changes only the physical renderer connection. Resumed source sessions must
+adopt retained handles and establish a fresh media channel and input lane.
+
+This uses existing Vivid 1.5 control records, with all authentication confined to the hidden server
+and pane producers. Foreground delivery, action and document correlations remain on VVMX 28. Restart
+an existing hidden server after installing the updated binary to enable wire lease issuance. A native
+macOS Metal check with two same-ID owners covered clean detach, abrupt replacement, source resume
+and owner-scoped revocation during an outstanding action.
 
 ## Plugin boundary
 

@@ -39,7 +39,8 @@ impl VirtualVivid {
         // for the overlay profiles is unaffected by their being on offer.
         let presenter = vivid_sdk::presenter::VirtualVivid::start_configured(
             listener,
-            vivid_sdk::presenter::PresenterConfig::terminal_with_overlay(config),
+            vivid_sdk::presenter::PresenterConfig::terminal_with_overlay(config)
+                .with_pane_session_leases(),
             events,
         )?;
         presenter.enable_overlay_host_relay();
