@@ -12,6 +12,7 @@ use vivid_gateway::{DeliveryOutcome, MediaChunk, MicrophonePacket};
 use vivid_protocol::auth::Secret32;
 use zeroize::Zeroizing;
 
+mod file_drops;
 #[path = "client/window_actions.rs"]
 mod window_actions;
 
@@ -299,7 +300,8 @@ pub fn attach(
                     .and_then(|secret| {
                         let mut builder = vivid_gateway::OuterBridge::builder(secret, display)
                             .control_endpoint(outer.control.clone())
-                            .external_overlay_document_editing();
+                            .external_overlay_document_editing()
+                            .external_file_drops();
                         if let Some(endpoint) = &outer.realtime {
                             builder = builder.realtime_endpoint(endpoint.clone());
                         }
@@ -477,6 +479,14 @@ pub fn attach(
                                 nodes,
                                 videos_needing_keyframes,
                             });
+                        }
+                    }
+                    ServerMessage::FileDrop {
+                        bridge_instance_id,
+                        message,
+                    } => {
+                        if let Some(worker) = bridge.as_mut() {
+                            worker.queue_file_drop(bridge_instance_id, message);
                         }
                     }
                     ServerMessage::OverlayHostRequest {
@@ -1037,6 +1047,8 @@ pub(crate) struct BridgeWorker {
 
 #[derive(Default)]
 struct TrackMediaQueues {
+    file_drops: VecDeque<(u64, crate::ipc::FileDropOutput)>,
+    file_drop_overflow: Option<u64>,
     window_actions: window_actions::Queue,
     dropped_presentations: HashMap<u64, BridgeSourceKey>,
     host_requests: VecDeque<(u64, vivid_sdk::presenter::OverlayHostRequest)>,
@@ -1611,6 +1623,10 @@ fn run_bridge_worker(
         MediaTraceKind::BridgeClientAttached { vivid: true },
     );
     let mut metrics = crate::metrics::BridgeMetrics::default();
+    let _ = client_writer.send(ClientMessage::FileDrop {
+        bridge_instance_id,
+        message: crate::ipc::FileDropInput::Capability(bridge.file_drop_capable()),
+    });
     let _ = client_writer.send(ClientMessage::OverlayHostProfiles {
         bridge_instance_id,
         profiles: bridge.overlay_host_profiles(),
@@ -1652,12 +1668,31 @@ fn run_bridge_worker(
     let mut force_sources = false;
     let mut window_actions = window_actions::Actions::default();
     let mut force_replacement = false;
+    let mut file_drops = file_drops::FileDrops::default();
+    let mut file_route_enabled = bridge.file_drop_capable();
     let mut document_sequence = 0_u64;
     let mut consecutive_projection_failures = 0_u32;
     let mut deferred: Option<BridgeMedia> = None;
     loop {
         if stopped.load(Ordering::Acquire) {
             break;
+        }
+        if file_route_enabled
+            && let Err(error) = file_drops.service(
+                &mut bridge,
+                bridge_instance_id,
+                &media_queues,
+                &client_writer,
+            )
+        {
+            log::warn!(event = "client.file_drop.unavailable", kind:? = error.kind(); "file relay unavailable on this attachment");
+            file_route_enabled = false;
+            let _ = bridge.sync_file_drop_bindings(&[], None);
+            let _ = client_writer.send(ClientMessage::FileDrop {
+                bridge_instance_id,
+                message: crate::ipc::FileDropInput::Capability(false),
+            });
+            file_drops = file_drops::FileDrops::default();
         }
         if let Ok(packets) = bridge.take_microphone_packets() {
             for MicrophonePacket {
@@ -2159,9 +2194,12 @@ fn run_bridge_worker(
                 continue;
             }
             consecutive_projection_failures = 0;
+            file_drops.projection_changed = true;
             let next_generation = bridge.diagnostic_instance_generation();
             if next_generation != diagnostic_generation {
                 diagnostic_generation = next_generation;
+                file_route_enabled = bridge.file_drop_capable();
+                file_drops = file_drops::FileDrops::default();
                 bridge_instance_id = bridge_instance_id.wrapping_add(2);
                 send_bridge_trace(
                     &client_writer,
@@ -2170,6 +2208,10 @@ fn run_bridge_worker(
                     None,
                     MediaTraceKind::BridgeClientAttached { vivid: true },
                 );
+                let _ = client_writer.send(ClientMessage::FileDrop {
+                    bridge_instance_id,
+                    message: crate::ipc::FileDropInput::Capability(bridge.file_drop_capable()),
+                });
                 let _ = client_writer.send(ClientMessage::OverlayHostProfiles {
                     bridge_instance_id,
                     profiles: bridge.overlay_host_profiles(),

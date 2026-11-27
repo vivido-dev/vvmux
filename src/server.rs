@@ -421,6 +421,8 @@ fn handle_client(stream: Transport, actor: ActorHandle) {
 
 fn clean_stale(paths: &RuntimePaths) -> io::Result<()> {
     if !paths.artifacts_exist() {
+        #[cfg(unix)]
+        platform::reclaim_orphan_presenter(&paths.vivid_socket)?;
         return Ok(());
     }
     if platform::session_is_connectable(&paths.socket) {
@@ -644,6 +646,31 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         pid
+    }
+
+    #[test]
+    fn orphaned_presenter_cleanup_requires_an_unserved_socket() {
+        use std::os::unix::net::UnixListener;
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint = directory.path().join("media");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        assert_eq!(
+            platform::reclaim_orphan_presenter(&endpoint)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        drop(listener);
+        platform::reclaim_orphan_presenter(&endpoint).unwrap();
+        assert!(!endpoint.exists());
+        fs::write(&endpoint, b"keep").unwrap();
+        assert_eq!(
+            platform::reclaim_orphan_presenter(&endpoint)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&endpoint).unwrap(), b"keep");
     }
 
     #[test]

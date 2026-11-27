@@ -1013,6 +1013,7 @@ impl SessionActor {
             .map(|source| bridge_key(source.key))
             .collect::<HashSet<_>>();
         self.documents.reconcile(&surfaces);
+        self.file_drops.reconcile_surfaces(&surfaces);
         let surface_count = u16::try_from(surfaces.len()).unwrap_or(u16::MAX);
         let track_count = u16::try_from(sources.len()).unwrap_or(u16::MAX);
         let node_count = u16::try_from(nodes.len()).unwrap_or(u16::MAX);

@@ -2,10 +2,9 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
@@ -725,46 +724,10 @@ pub fn session_is_connectable(endpoint: &str) -> bool {
     connect_session(endpoint).is_ok()
 }
 
-pub struct VirtualPresenterListener {
-    inner: TcpListener,
-    endpoint: String,
-}
-
-impl VirtualPresenterListener {
-    pub fn bind(_endpoint: PathBuf) -> io::Result<Self> {
-        let inner = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        inner.set_nonblocking(true)?;
-        let address = inner.local_addr()?;
-        let SocketAddr::V4(address) = address else {
-            return Err(io::Error::other("Windows Vivid listener is not IPv4"));
-        };
-        if *address.ip() != Ipv4Addr::LOCALHOST {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Windows Vivid listener is not bound to exact IPv4 loopback",
-            ));
-        }
-        Ok(Self {
-            inner,
-            endpoint: format!("tcp:127.0.0.1:{}", address.port()),
-        })
-    }
-
-    pub fn endpoint(&self) -> String {
-        self.endpoint.clone()
-    }
-
-    pub fn accept(&self) -> io::Result<Transport> {
-        let (stream, peer) = self.inner.accept()?;
-        stream.set_nonblocking(false)?;
-        match peer {
-            SocketAddr::V4(address) if *address.ip() == Ipv4Addr::LOCALHOST => split_tcp(stream),
-            _ => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Windows Vivid peer is not exact IPv4 loopback",
-            )),
-        }
-    }
+pub fn bind_virtual_presenter(
+    _endpoint: &Path,
+) -> io::Result<vivid_sdk::presenter::SocketListener> {
+    vivid_sdk::presenter::SocketListener::bind("tcp:127.0.0.1:0")
 }
 
 pub fn windows_config_path() -> Option<PathBuf> {
@@ -2074,10 +2037,6 @@ fn domain_hash(domain: &[u8], value: &[u8]) -> [u8; 32] {
 
 fn hex_prefix(bytes: &[u8], length: usize) -> String {
     hex::encode(&bytes[..length])
-}
-
-fn split_tcp(stream: TcpStream) -> io::Result<Transport> {
-    Transport::from_tcp(stream)
 }
 
 fn require_handle(handle: HANDLE, message: &'static str) -> io::Result<()> {

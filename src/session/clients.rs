@@ -530,6 +530,7 @@ impl SessionActor {
                         MediaTraceKind::SnapshotRetry,
                     );
                     if reset_outer_session {
+                        self.clear_file_drops();
                         self.documents.reset(&self.vivid);
                         // Fragment and attachment identities are scoped to the outer session.
                         // Source-scoped recovery reuses that session and must preserve unrelated
@@ -604,6 +605,7 @@ impl SessionActor {
                     )
                 {
                     if instance_changed {
+                        self.clear_file_drops();
                         self.bridge_local_revision = 0;
                         self.outer_attachment_generations.clear();
                         self.retained_replay_requests.clear();
@@ -706,6 +708,7 @@ impl SessionActor {
                         || self.bridge_instance_id.is_none()
                     {
                         if self.bridge_instance_id != Some(bridge_instance_id) {
+                            self.clear_file_drops();
                             self.bridge_local_revision = 0;
                             self.outer_attachment_generations.clear();
                             self.retained_replay_requests.clear();
@@ -767,6 +770,14 @@ impl SessionActor {
                 {
                     tab.set_focus(pane);
                     self.projection_changed();
+                }
+            }
+            ClientMessage::FileDrop {
+                bridge_instance_id,
+                message,
+            } => {
+                if self.is_presenter(id) && self.bridge_instance_id == Some(bridge_instance_id) {
+                    self.receive_file_drop(id, bridge_instance_id, message);
                 }
             }
             ClientMessage::OverlayHostProfiles {
@@ -1114,6 +1125,7 @@ impl SessionActor {
     pub(super) fn release_presentation(&mut self) {
         self.native_presentations.reset(&self.vivid);
         self.window_actions.reset(&self.vivid);
+        self.clear_file_drops();
         self.documents.reset(&self.vivid);
         self.vivid.set_overlay_document_host_profiles(&[]);
         self.input_epochs.reset();

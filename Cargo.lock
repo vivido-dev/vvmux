@@ -3387,6 +3387,7 @@ dependencies = [
 name = "vivid_gateway"
 version = "1.5.13"
 dependencies = [
+ "sha2 0.11.0",
  "vivid_protocol",
  "vivid_sdk",
 ]

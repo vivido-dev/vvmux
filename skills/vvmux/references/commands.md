@@ -40,7 +40,7 @@ also appear in their NDJSON step records. Read the server's codes from `msg capa
 `vvmux msg` opens the named session's private VVMX control endpoint. On Unix the runtime directory
 is owner-only, the socket has mode 0600, and both ends check the connected peer's UID. Windows
 uses a per-user named pipe. For the methods and row-scoped waits below, the native client and
-server use private VVMX version 28. Restart an older session server after upgrading. The 12-byte
+server use private VVMX version 29. Restart an older session server after upgrading. The 12-byte
 preface carries the wire version, channel kind and maximum
 record size. Each record has a 16-byte big-endian header with a sequence, type, flags and body
 length. Control bodies are capped at 1 MiB and bulk bodies at 64 MiB. Automation replies can span

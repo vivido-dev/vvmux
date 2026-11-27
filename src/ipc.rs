@@ -38,7 +38,8 @@ pub const MAGIC: &[u8; 4] = b"VVMX";
 /// Version 27 carries same-host monotonic deadlines and publication-bound document edits.
 /// Version 28 adds paced and render-verified mouse gestures, scoped output observations,
 /// terminal reset/respawn, and the physical-row limit for text waits.
-pub const VERSION: u16 = 28;
+/// Version 29 carries attachment-scoped file offers and receiver-paced file chunks.
+pub const VERSION: u16 = 29;
 /// Raised when a peer's preface carries a different [`VERSION`].
 ///
 /// A session server outlives the binary that spawned it, so rebuilding across a version bump
@@ -60,6 +61,8 @@ const MEDIA_RECORD: u16 = 2;
 const RENDER_RECORD: u16 = 3;
 /// Record type of a microphone audio chunk. Part of the VVMX wire format.
 const MICROPHONE_RECORD: u16 = 4;
+const FILE_CHUNK_RECORD: u16 = 5;
+const FILE_CHUNK_HEADER: usize = 20;
 
 /// Byte payloads bypass JSON because `serde_json` has no byte representation: a `Vec<u8>` becomes a
 /// decimal number per byte, which measured at 3.57x for media and 3.29x for terminal frames, paid
@@ -1397,8 +1400,74 @@ pub struct OverlayKeyInput {
     pub text: String,
 }
 
+/// The hidden server grants one chunk at a time on the private attachment.
+pub(crate) const FILE_DROP_CHUNK: usize = 16 * 1024;
+pub(crate) const FILE_DROP_LIMIT: usize = 1024 * 1024;
+pub(crate) const FILE_DROP_SLOTS: usize = 4;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FileDropInput {
+    Capability(bool),
+    Begin {
+        id: u64,
+        binding: vivid_sdk::presenter::BridgeFileDropBinding,
+        name: String,
+        length: u32,
+    },
+    #[serde(skip)] // File bytes use a size-checked binary record.
+    Chunk {
+        id: u64,
+        offset: u32,
+        bytes: Vec<u8>,
+    },
+    Cancel {
+        id: u64,
+    },
+}
+
+impl std::fmt::Debug for FileDropInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Capability(enabled) => f.debug_tuple("Capability").field(enabled).finish(),
+            Self::Begin { id, length, .. } => f
+                .debug_struct("Begin")
+                .field("id", id)
+                .field("length", length)
+                .finish_non_exhaustive(),
+            Self::Chunk { id, offset, bytes } => f
+                .debug_struct("Chunk")
+                .field("id", id)
+                .field("offset", offset)
+                .field("length", &bytes.len())
+                .finish(),
+            Self::Cancel { id } => f.debug_struct("Cancel").field("id", id).finish(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FileDropOutput {
+    Bindings {
+        bindings: Vec<vivid_sdk::presenter::BridgeFileDropBinding>,
+        focus: Option<u64>,
+    },
+    Pull {
+        id: u64,
+        offset: u32,
+    },
+    Result {
+        id: u64,
+        code: u64,
+        basename: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ClientMessage {
+    FileDrop {
+        bridge_instance_id: u64,
+        message: FileDropInput,
+    },
     Microphone {
         bridge_instance_id: u64,
         source: vivid_sdk::presenter::BridgeSourceKey,
@@ -1603,6 +1672,10 @@ pub struct WindowActionRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ServerMessage {
+    FileDrop {
+        bridge_instance_id: u64,
+        message: FileDropOutput,
+    },
     OverlayHostRequest {
         bridge_instance_id: u64,
         request: vivid_sdk::presenter::OverlayHostRequest,
@@ -1811,6 +1884,7 @@ impl RecordReader {
                 }
                 Ok(message)
             }
+            FILE_CHUNK_RECORD => decode_file_chunk(&body),
             MICROPHONE_RECORD => decode_microphone(&body),
             _ => Err(invalid("unexpected client record")),
         }
@@ -1831,6 +1905,12 @@ impl RecordReader {
         }
         if length > self.maximum_body {
             return Err(invalid("VVMX record body exceeds negotiated limit"));
+        }
+        if record_type == FILE_CHUNK_RECORD
+            && !(FILE_CHUNK_HEADER..=FILE_CHUNK_HEADER + FILE_DROP_CHUNK)
+                .contains(&(length as usize))
+        {
+            return Err(invalid("invalid file chunk record size"));
         }
         if record_type == MICROPHONE_RECORD
             && length != 48
@@ -1868,6 +1948,25 @@ impl RecordWriter {
     }
 
     pub fn send_client(&mut self, message: &ClientMessage) -> io::Result<()> {
+        if let ClientMessage::FileDrop {
+            bridge_instance_id,
+            message: FileDropInput::Chunk { id, offset, bytes },
+        } = message
+        {
+            if bytes.len() > FILE_DROP_CHUNK {
+                return Err(invalid("file chunk exceeds private record limit"));
+            }
+            return self.write_raw_parts(
+                FILE_CHUNK_RECORD,
+                0,
+                &[
+                    &bridge_instance_id.to_be_bytes(),
+                    &id.to_be_bytes(),
+                    &offset.to_be_bytes(),
+                    bytes,
+                ],
+            );
+        }
         if let ClientMessage::Microphone {
             bridge_instance_id,
             source,
@@ -2261,6 +2360,29 @@ fn decode_preface(preface: &[u8; 12]) -> io::Result<(ChannelKind, u32)> {
     Ok((channel, maximum))
 }
 
+fn decode_file_chunk(body: &[u8]) -> io::Result<ClientMessage> {
+    if !(FILE_CHUNK_HEADER..=FILE_CHUNK_HEADER + FILE_DROP_CHUNK).contains(&body.len()) {
+        return Err(invalid("invalid file chunk record size"));
+    }
+    let bridge_instance_id = u64::from_be_bytes(body[..8].try_into().unwrap());
+    let id = u64::from_be_bytes(body[8..16].try_into().unwrap());
+    let offset = u32::from_be_bytes(body[16..20].try_into().unwrap());
+    if bridge_instance_id == 0
+        || id == 0
+        || u64::from(offset) + (body.len() - FILE_CHUNK_HEADER) as u64 > FILE_DROP_LIMIT as u64
+    {
+        return Err(invalid("invalid file chunk identity or extent"));
+    }
+    Ok(ClientMessage::FileDrop {
+        bridge_instance_id,
+        message: FileDropInput::Chunk {
+            id,
+            offset,
+            bytes: body[FILE_CHUNK_HEADER..].to_vec(),
+        },
+    })
+}
+
 fn decode_microphone(body: &[u8]) -> io::Result<ClientMessage> {
     if body.len() != 48 && body.len() != 48 + vivid_protocol::audio_input::BODY_BYTES as usize {
         return Err(invalid("invalid microphone record size"));
@@ -2457,6 +2579,25 @@ mod tests {
             server_reader.recv::<ClientMessage>().unwrap(),
             ClientMessage::Ping
         );
+        // Exercise the native binary route and its upper and empty-file boundaries.
+        for bytes in [vec![], vec![0xff; FILE_DROP_CHUNK]] {
+            let chunk = ClientMessage::FileDrop {
+                bridge_instance_id: 41,
+                message: FileDropInput::Chunk {
+                    id: 2,
+                    offset: 0,
+                    bytes,
+                },
+            };
+            serde_json::to_vec(&chunk).unwrap_err();
+            client_writer.lock().unwrap().send_client(&chunk).unwrap();
+            assert_eq!(server_reader.recv_client().unwrap(), chunk);
+        }
+        let mut past_end = vec![1; FILE_CHUNK_HEADER + 1];
+        past_end[16..20].copy_from_slice(&(FILE_DROP_LIMIT as u32).to_be_bytes());
+        decode_file_chunk(&past_end).unwrap_err();
+        decode_file_chunk(&past_end[..FILE_CHUNK_HEADER - 1]).unwrap_err();
+
         let recovery = ClientMessage::BridgeNeedKeyframes(vec![BridgeKeyframeRequest {
             source: BridgeSourceKey {
                 producer: 7,

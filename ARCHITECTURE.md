@@ -320,7 +320,7 @@ checked pixel dimensions; Windows accepts the same internal call and continues u
 This is the sole scoped PTY media exception in vvmux and does not change the Vivid wire stack.
 
 ```text
-Vivi → inner vvmux presenter → VVMX 28 → outer vvmux producer → Vivido
+Vivi → inner vvmux presenter → VVMX 29 → outer vvmux producer → Vivido
 ```
 
 
@@ -331,7 +331,7 @@ edit carries its full surface key, original editor and revision, and a sequence
 number. The native client and server share a monotonic clock. Serialization,
 IPC queueing and locking all consume the original one-second input lifetime.
 Clearing an excerpt retires its revisions. Detach and session replacement retire
-the attachment's grants and pending publications. Version 28 also carries the automation additions for pane lifecycle, paced mouse input, output observations and row-scoped text waits. Both binaries must use VVMX 28.
+the attachment's grants and pending publications. Version 28 also carries the automation additions for pane lifecycle, paced mouse input, output observations and row-scoped text waits. Version 29 adds receiver-paced file transfers. Both binaries must use VVMX 29.
 
 Version 21 also carries bounded overlay host requests/replies and native input events. The inner
 presenter queues vector frames/assets as acknowledged media deliveries; retained rehydration
@@ -521,7 +521,7 @@ foreground attachment changes only the physical renderer connection. Resumed sou
 adopt retained handles and establish a fresh media channel and input lane.
 
 This uses existing Vivid 1.5 control records, with all authentication confined to the hidden server
-and pane producers. Foreground delivery, action and document correlations remain on VVMX 28. Restart
+and pane producers. Foreground delivery, action and document correlations use the private attachment protocol. Restart
 an existing hidden server after installing the updated binary to enable wire lease issuance. A native
 macOS Metal check with two same-ID owners covered clean detach, abrupt replacement, source resume
 and owner-scoped revocation during an outstanding action.
@@ -664,3 +664,16 @@ Only the recorded descriptions were available for the following results on 2026-
 [^historical-7]: `2026-11-15-sdk-vector-mux-pending-action-macos.json`
 [^historical-8]: `2026-11-15-sdk-vector-mux-receipt-gap-macos.json`
 [^historical-9]: `2026-11-15-sdk-vector-external-outcomes-macos.json`
+
+
+### Terminating file transfers
+
+A writable local foreground advertises file transfer only after its physical presenter accepts
+the profile. The hidden server then enables inner producer negotiation. A pane-wide grant
+follows focus for new offers. Switching between bound panes preserves the original destination of an accepted copy.
+Switching to an unbound pane withdraws the physical binding and currently cancels that copy. Replacing or detaching the foreground retires that attachment's transfers.
+
+VVMX 29 carries a validated basename, declared length and owner descriptor, then one 16 KiB
+chunk per server request. Each attachment admits four transfers of up to one MiB each, with
+one pending transfer per original producer. Both Vivid sessions have their own grants, credit
+and result correlation. Only the inner receiver supplies the successful final basename.

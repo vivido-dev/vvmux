@@ -1,17 +1,15 @@
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, PipeReader, Read, Write};
-use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{ConnectionCancel, Transport};
+use super::Transport;
 use vivid_sdk::presenter::DisplayMetrics;
 
 pub type SessionEndpoint = PathBuf;
@@ -739,7 +737,7 @@ impl SessionListener {
         let (stream, _) = self.inner.accept()?;
         stream.set_nonblocking(false)?;
         require_peer_owner(&stream)?;
-        split_unix(stream)
+        Transport::from_unix(stream)
     }
 }
 
@@ -750,117 +748,45 @@ pub fn connect_session(endpoint: &Path) -> io::Result<Transport> {
     let owner = crate::logging::Timing::start("peer_owner", "connect");
     require_peer_owner(&stream)?;
     drop(owner);
-    split_unix(stream)
+    Transport::from_unix(stream)
 }
 
 pub fn session_is_connectable(endpoint: &Path) -> bool {
     UnixStream::connect(endpoint).is_ok()
 }
 
-pub struct VirtualPresenterListener {
-    inner: UnixListener,
-    endpoint: PathBuf,
-}
-
-impl VirtualPresenterListener {
-    pub fn bind(endpoint: PathBuf) -> io::Result<Self> {
-        if endpoint.exists() {
-            fs::remove_file(&endpoint)?;
-        }
-        let inner = UnixListener::bind(&endpoint)?;
-        fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600))?;
-        inner.set_nonblocking(true)?;
-        Ok(Self { inner, endpoint })
+/// Reclaim a media socket left behind after all other session artifacts disappeared.
+pub fn reclaim_orphan_presenter(endpoint: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = match fs::symlink_metadata(endpoint) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    if !metadata.file_type().is_socket() || metadata.uid() != effective_uid() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "occupied presenter path",
+        ));
     }
-
-    pub fn endpoint(&self) -> String {
-        format!("unix:{}", self.endpoint.display())
-    }
-
-    pub fn accept(&self) -> io::Result<Transport> {
-        let (stream, _) = self.inner.accept()?;
-        stream.set_nonblocking(false)?;
-        require_peer_owner(&stream)?;
-        split_unix(stream)
+    match UnixStream::connect(endpoint) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "presenter is still listening",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => fs::remove_file(endpoint),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
-impl Drop for VirtualPresenterListener {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.endpoint);
-    }
-}
-
-fn split_unix(stream: UnixStream) -> io::Result<Transport> {
-    let reader = stream.try_clone()?;
-    let cancel_reader = reader.try_clone()?;
-    let cancel_writer = stream.try_clone()?;
-    let cancel = ConnectionCancel::new(move || {
-        let _ = cancel_reader.shutdown(Shutdown::Both);
-        let _ = cancel_writer.shutdown(Shutdown::Both);
-    });
-    // Darwin rejects SO_RCVTIMEO on local-domain sockets with EINVAL. Keep the timeout in
-    // userspace and poll before each read so handshake deadlines work identically on every Unix
-    // platform without changing the socket into nonblocking mode.
-    let read_timeout = Arc::new(Mutex::new(None));
-    let timeout_value = Arc::clone(&read_timeout);
-    let timeout = Arc::new(move |duration: Option<Duration>| {
-        *timeout_value
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = duration;
-        Ok(())
-    });
-    Ok(Transport::new(
-        Box::new(PollTimeoutReader {
-            stream: reader,
-            timeout: read_timeout,
-        }),
-        Box::new(stream),
-        cancel,
-        timeout,
-    ))
-}
-
-struct PollTimeoutReader {
-    stream: UnixStream,
-    timeout: Arc<Mutex<Option<Duration>>>,
-}
-
-impl Read for PollTimeoutReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let timeout = *self
-            .timeout
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(timeout) = timeout {
-            let milliseconds = i32::try_from(timeout.as_millis().max(1)).unwrap_or(i32::MAX);
-            let mut descriptor = libc::pollfd {
-                fd: self.stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            loop {
-                // SAFETY: `poll` reads and writes exactly one `pollfd`, the live local passed with
-                // a count of one.
-                match unsafe { libc::poll(&raw mut descriptor, 1, milliseconds) } {
-                    -1 => {
-                        let error = io::Error::last_os_error();
-                        if error.kind() != io::ErrorKind::Interrupted {
-                            return Err(error);
-                        }
-                    }
-                    0 => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "local transport read timed out",
-                        ));
-                    }
-                    _ => break,
-                }
-            }
-        }
-        self.stream.read(buf)
-    }
+pub fn bind_virtual_presenter(endpoint: &Path) -> io::Result<vivid_sdk::presenter::SocketListener> {
+    let path = endpoint.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "presenter endpoint must be UTF-8",
+        )
+    })?;
+    vivid_sdk::presenter::SocketListener::bind(&format!("unix:{path}"))
 }
 
 /// The effective user ID of this process: the owner every private vvmux file must have.

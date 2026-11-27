@@ -62,6 +62,7 @@ mod copy_vi;
 mod mouse_gestures;
 use mouse_gestures::PacedMouse;
 mod documents;
+mod file_drops;
 mod input;
 mod input_epochs;
 mod overlays;
@@ -2163,6 +2164,7 @@ struct SessionActor {
     native_presentations: presentations::NativePresentations,
     window_actions: window_actions::WindowActions,
     documents: documents::Documents,
+    file_drops: file_drops::FileDrops,
     input_epochs: input_epochs::InputEpochs,
     media_projection_pending: Arc<AtomicBool>,
     /// Coalesces config-change wakes from the watcher thread, as `media_projection_pending` does
@@ -2429,6 +2431,7 @@ pub fn start(options: SessionOptions) -> io::Result<ActorHandle> {
         native_presentations,
         window_actions,
         documents: documents::Documents::default(),
+        file_drops: file_drops::FileDrops::default(),
         input_epochs: input_epochs::InputEpochs::default(),
         media_projection_pending,
         config_reload_pending,
@@ -2595,6 +2598,7 @@ impl SessionActor {
 
     fn sync_pending_media_projection(&mut self) {
         self.service_native_presentations();
+        self.service_file_drops();
         self.service_window_actions();
         if self.media_projection_pending.swap(false, Ordering::AcqRel) {
             self.sync_media(false);

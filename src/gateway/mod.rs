@@ -1195,6 +1195,14 @@ fn handle_session_message(
                 videos_needing_keyframes,
             });
         }
+        ServerMessage::FileDrop {
+            bridge_instance_id,
+            message,
+        } => {
+            if let Some(worker) = bridge.as_mut() {
+                worker.queue_file_drop(bridge_instance_id, message);
+            }
+        }
         ServerMessage::OverlayHostRequest {
             bridge_instance_id,
             request,
