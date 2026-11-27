@@ -788,9 +788,11 @@ fn execute_step(
         idempotency_key: step.idempotency_key.clone(),
         method,
     };
+    let round_trip = crate::logging::Timing::start("round_trip", request.method.name());
     crate::automation::send_request(writer, request)?;
     let action =
         crate::automation::response_result(crate::automation::receive_response(reader, id)?)?;
+    drop(round_trip);
 
     if let Some(assertion) = &step.assert
         && let (Some(pointer), Some(expected)) =

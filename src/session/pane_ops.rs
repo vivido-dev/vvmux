@@ -2157,6 +2157,7 @@ impl SessionActor {
                     "vivid_capable": client.vivid,
                     "media_enabled": client.media_enabled,
                     "retained_inflight": client.shared_visuals.inflight.len(),
+                    "retained_media_acknowledgements": client.retained_media_acknowledgements,
                     "retained_pending_revision": client.shared_visuals.pending_revision,
                     "kitty_graphics": client.kitty_graphics,
                     "focused": client.focused,

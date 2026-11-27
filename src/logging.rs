@@ -26,6 +26,33 @@ use log::kv::{Key, Value as KvValue, VisitSource};
 use log::{LevelFilter, Log, Metadata, Record};
 use serde_json::{Map, Value};
 
+/// Trace-only elapsed time for one phase, labeled with a fixed phase and wire method.
+pub(crate) struct Timing {
+    start: Option<std::time::Instant>,
+    phase: &'static str,
+    method: &'static str,
+}
+
+impl Timing {
+    pub(crate) fn start(phase: &'static str, method: &'static str) -> Self {
+        Self {
+            start: log::log_enabled!(log::Level::Trace).then(std::time::Instant::now),
+            phase,
+            method,
+        }
+    }
+}
+
+impl Drop for Timing {
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            log::trace!(event = "automation.timing", phase = self.phase, method = self.method,
+                elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                "automation phase completed");
+        }
+    }
+}
+
 /// Verbosity of the diagnostic log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LogLevel {

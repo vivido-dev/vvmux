@@ -355,6 +355,10 @@ finished.
 
 ## Events, plans, leases, recording
 
+For repeated observations or mutations, submit the steps to one `run-plan` process. Each
+additional invocation of `vvmux msg` starts the executable and establishes a new connection.
+A plan executes the steps in order and can bind a created pane ID for later steps.
+
 ```sh
 vvmux msg subscribe --name pane.screen_changed --name agent.status_changed
 vvmux msg run-plan --file plan.json --preflight

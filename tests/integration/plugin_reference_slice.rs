@@ -73,6 +73,8 @@ fn reference_plugins_cover_install_discovery_invoke_pane_media_and_disable() {
         config_home: config_home.clone(),
     };
 
+    let viewer = std::env::var_os("VVMUX_TEST_REAL_VIVI")
+        .map(|_| super::multi_client::AttachedPluginViewer::new(&runtime, &name));
     let catalog = json(
         command(binary, &runtime, &config_home)
             .args(["plugin", "catalog", "--target", &name, "--json"])
@@ -117,6 +119,33 @@ fn reference_plugins_cover_install_discovery_invoke_pane_media_and_disable() {
     );
     let pane_id = opened["pane_id"].as_u64().unwrap();
     assert_eq!(opened["vivid"], true);
+    if let Some(viewer) = &viewer {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let media = json(msg(
+                binary,
+                &runtime,
+                &config_home,
+                &name,
+                &["inspect-media", "--pane-id", &pane_id.to_string()],
+            ));
+            if media["surfaces"]
+                .as_array()
+                .is_some_and(|surfaces| !surfaces.is_empty())
+                && media["tracks"]
+                    .as_array()
+                    .is_some_and(|tracks| !tracks.is_empty())
+                && viewer.tracks() > 0
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "real Vivi published no chart track"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     assert_success(&msg(
         binary,
         &runtime,
@@ -264,7 +293,11 @@ fn command(binary: &str, runtime: &Path, config_home: &Path) -> Command {
     command
         .env("XDG_RUNTIME_DIR", runtime)
         .env("XDG_CONFIG_HOME", config_home)
-        .env("VVMUX_VIVI_BIN", runtime.parent().unwrap().join("vivi"))
+        .env(
+            "VVMUX_VIVI_BIN",
+            std::env::var_os("VVMUX_TEST_REAL_VIVI")
+                .map_or_else(|| runtime.parent().unwrap().join("vivi"), PathBuf::from),
+        )
         .env_remove("VIVID_ENDPOINT")
         .env_remove("VIVID_TOKEN")
         .env_remove("VIVID_ROOT_SECRET");

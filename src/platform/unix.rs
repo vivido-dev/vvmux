@@ -744,8 +744,12 @@ impl SessionListener {
 }
 
 pub fn connect_session(endpoint: &Path) -> io::Result<Transport> {
+    let connect = crate::logging::Timing::start("socket_connect", "connect");
     let stream = UnixStream::connect(endpoint)?;
+    drop(connect);
+    let owner = crate::logging::Timing::start("peer_owner", "connect");
     require_peer_owner(&stream)?;
+    drop(owner);
     split_unix(stream)
 }
 

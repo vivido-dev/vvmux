@@ -286,6 +286,7 @@ pub(crate) struct PluginPaneLaunch {
 
 pub enum ActorEvent {
     Client {
+        queued: Option<crate::logging::Timing>,
         id: u64,
         writer: SharedWriter,
         cancel: crate::platform::ConnectionCancel,
@@ -632,6 +633,7 @@ struct AttachedClient {
     /// Frames are numbered per client, so flow control counts only this client's backlog.
     frame_id: u64,
     acknowledged_frame: u64,
+    retained_media_acknowledgements: u64,
     rendered_session_sequence: u64,
     frame_sequences: VecDeque<(u64, u64)>,
     /// The screen this client last received, which its next frame is diffed against.
@@ -2722,11 +2724,13 @@ impl SessionActor {
         self.current_client = None;
         match event {
             ActorEvent::Client {
+                queued,
                 id,
                 writer,
                 cancel,
                 message,
             } => {
+                drop(queued);
                 self.handle_client(id, writer, cancel, message)?;
             }
             ActorEvent::Disconnected(id) => {

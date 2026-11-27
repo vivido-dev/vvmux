@@ -110,8 +110,10 @@ impl SessionActor {
             .name("vvmux-session-snapshot".into())
             .spawn(move || {
                 // Both files in one pass, so shape and history always describe the same generation.
+                let write = crate::logging::Timing::start("snapshot_write", "session");
                 let result = crate::session_state::save_snapshot(&paths.snapshot, &snapshot)
                     .and_then(|()| write_history(&paths.history, keep_history, &history));
+                drop(write);
                 let _ = sender.send(ActorEvent::SnapshotWritten {
                     result: result.map_err(|error| error.to_string()),
                 });
@@ -124,6 +126,7 @@ impl SessionActor {
 
     /// The live session as a persistable snapshot, or `None` when it has no saveable shape.
     pub(super) fn capture_session_snapshot(&self) -> Option<(SessionSnapshot, SessionHistory)> {
+        let _timing = crate::logging::Timing::start("snapshot_capture", "session");
         let mut capture = SnapshotCapture::default();
         let layout = self.capture_layout_with_extras(Some(&mut capture)).ok()?;
         let history = if self.config.session.pane_history {

@@ -369,7 +369,7 @@ owner preserves its same-ID peer, and the peer's repaint waits for its own frame
 This is headless native rendering/readback with explicit admission. Ordinary
 AppKit mux windows, physical input/device transitions, document
 forwarding and broader recovery/load distributions remain unqualified.
-[Actual mux original outcomes](../vivid_compositor/docs/performance/2026-11-15-sdk-vector-mux-original-outcomes-macos.json).
+Actual mux original outcomes[^historical-1].
 A second actual-mux probe qualifies two foreground replacements: graceful
 `Ctrl+b d` detach/reattach, then SIGKILL of only the fixture-owned client followed
 by explicit media claim. Both producers and the hidden server remain alive.
@@ -383,7 +383,7 @@ frame admission. Metadata comes from the public, sanitized `list-clients` and
 This is finite headless Metal qualification. At that checkpoint, documents, ordinary
 AppKit mux windows, physical input/devices, leases/input-lane replacement and
 sustained or arbitrary recovery/load remain open.
-[Actual mux replacement](../vivid_compositor/docs/performance/2026-11-15-sdk-vector-mux-replacement-macos.json).
+Actual mux replacement[^historical-2].
 Input incarnation now crosses the process boundary independently from scene
 presentation. The actor retains each SDK `OverlayInputEpoch` and assigns a
 checked, monotonic, nonzero correlation to its complete source key. At most 64
@@ -406,7 +406,7 @@ still accepts `stale` text under the identical final assertion. These are finite
 synthetic input/display checks, with no physical input or AppKit claim. Pane-side
 lease creation currently returns `UNSUPPORTED_PROFILE` (3), so leased source
 resume remains an adoption gap rather than a qualified mux path.
-[Actual mux input-lane evidence](../vivid_compositor/docs/performance/2026-11-15-sdk-vector-mux-input-lane-macos.json).
+Actual mux input-lane evidence[^historical-3].
 A further actual-mux probe uses only the two original revision-one scenes through
 three focus changes and canonical input-lane replacement. Native host-produced
 images refresh input eligibility without a producer repaint. Stale input is
@@ -420,7 +420,7 @@ The hidden server/client/bridge and original channels remain unchanged. This
 adds development-only qualification; no production mux or IPC behavior changes.
 Ordinary AppKit mux windows, leased source resume, documents and
 broader recovery/load/physical/platform/device acceptance remain open.
-[Retained mux focus evidence](../vivid_compositor/docs/performance/2026-11-15-sdk-vector-mux-static-focus-macos.json).
+Retained mux focus evidence[^historical-4].
 The gateway now exposes a bounded external window-action admission primitive for
 this process split. It retains the exact independent physical address while an
 `ExternalActionClaim` awaits an original-server decision. The original SDK action
@@ -434,7 +434,7 @@ The six socket regressions pass with real original SDK claims and same-ID peer
 node updates, including a real unanswered ten-second claim hold with peer
 updates and both input lanes live. Their decision handoff was in-process; production mux adoption was still open
 at that API checkpoint, which used VVMX 25.
-[External action API evidence](../vivid_compositor/docs/performance/2026-11-15-sdk-vector-external-actions-macos.json).
+External action API evidence[^historical-5].
 
 The actual macOS mux now forwards producer-requested Focus, Raise, Lower,
 Center and Close through VVMX 26. The hidden server installs the SDK action route
@@ -480,7 +480,7 @@ mux windows, physical focus/IME/secure input/accessibility/scanout, display-scal
 and device transitions, other platforms/GPUs/devices and broader sustained/fault
 matrices remain open. The fixture originally used private VVMX 26;
 Vivid 1.5 wire/profile/registry and dependencies are unchanged.
-[Mux window-action evidence](../vivid_compositor/docs/performance/2026-11-15-sdk-vector-mux-window-actions-macos.json).
+Mux window-action evidence[^historical-6].
 
 A queued window action now also passes actual-mux foreground replacement.
 Only the fixture-owned client is stopped with SIGSTOP. Public server diagnostics
@@ -494,7 +494,7 @@ The six mux probes and three-route Metal winding regression pass. This qualifies
 that queued, unclaimed abrupt-loss case only. Already-claimed RPCs during
 replacement, mixed saturation and ordinary AppKit/physical/platform/device gates
 remain explicit. No additional feature work is included in this qualification.
-[Queued action replacement evidence](../vivid_compositor/docs/performance/2026-11-15-sdk-vector-mux-pending-action-macos.json).
+Queued action replacement evidence[^historical-7].
 
 In the ordinary macOS compositor window, four trials held a server-confirmed
 claimed Center while an independent producer committed another scene. Graceful
@@ -507,8 +507,8 @@ same-ID peer's pending request. The test then completes the peer's fresh Center.
 
 
 The earlier negative probe and API-only checkpoint remain historical evidence:
-[Receipt gap](../vivid_compositor/docs/performance/2026-11-15-sdk-vector-mux-receipt-gap-macos.json),
-[External outcome API](../vivid_compositor/docs/performance/2026-11-15-sdk-vector-external-outcomes-macos.json).
+Receipt gap[^historical-8],
+External outcome API[^historical-9].
 
 ## Plugin boundary
 
@@ -634,3 +634,17 @@ The presenting client forwards gateway `BridgePosition` observations to the daem
 actor admits them only from the active client and current bridge instance, then the SDK virtual
 presenter checks complete source ownership, decoder generation and playback request. Inner
 TRACK_STATUS thus reports physical clock/picture observations rather than media admission.
+
+## Historical artifact availability
+
+Only the recorded descriptions were available for the following results on 2026-11-27. The original artifacts were absent from the checkout, reachable project commits and local snapshots inspected.
+
+[^historical-1]: `2026-11-15-sdk-vector-mux-original-outcomes-macos.json`
+[^historical-2]: `2026-11-15-sdk-vector-mux-replacement-macos.json`
+[^historical-3]: `2026-11-15-sdk-vector-mux-input-lane-macos.json`
+[^historical-4]: `2026-11-15-sdk-vector-mux-static-focus-macos.json`
+[^historical-5]: `2026-11-15-sdk-vector-external-actions-macos.json`
+[^historical-6]: `2026-11-15-sdk-vector-mux-window-actions-macos.json`
+[^historical-7]: `2026-11-15-sdk-vector-mux-pending-action-macos.json`
+[^historical-8]: `2026-11-15-sdk-vector-mux-receipt-gap-macos.json`
+[^historical-9]: `2026-11-15-sdk-vector-external-outcomes-macos.json`

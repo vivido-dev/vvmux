@@ -762,6 +762,25 @@ fn raster_producer_child() {
         producers.push(Some((session, surface, node, channel)));
     }
     println!("RASTERS-READY");
+    if directory.join("preview-soak").exists() {
+        let (_, _, _, channel) = producers[0].as_ref().unwrap();
+        let until = Instant::now() + Duration::from_mins(5);
+        let mut last = 1;
+        while Instant::now() < until {
+            let next = fs::read_to_string(directory.join("next-frame"))
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(last);
+            if next > last {
+                channel
+                    .send_raster(0, next, &[next.to_le_bytes()[0]; 16], false)
+                    .unwrap();
+                last = next;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        return;
+    }
     let deadline = Instant::now() + Duration::from_mins(1);
     let mut updated = [false; 2];
     let mut after_close = false;
@@ -1201,4 +1220,76 @@ while True:
             ],
         ));
     }
+}
+
+/// Keep a real foreground client and its accepting outer presenter alive for a product fixture.
+pub(super) struct AttachedPluginViewer {
+    _client: Client,
+    outer: OuterWindow,
+}
+
+impl AttachedPluginViewer {
+    pub(super) fn new(runtime: &Path, session: &str) -> Self {
+        let outer = OuterWindow::start(100, 30);
+        let client = Client::attach(runtime, session, 100, 30, "", &outer.environment);
+        Self {
+            _client: client,
+            outer,
+        }
+    }
+
+    pub(super) fn tracks(&self) -> usize {
+        self.outer.tracks()
+    }
+}
+
+/// Run explicitly with `cargo test --test integration plugin_preview_soak -- --ignored --nocapture`.
+#[test]
+#[ignore = "manual plugin preview soak with a real attached client, PTY and outer presenter"]
+fn plugin_preview_soak() {
+    let directory = temporary_runtime("vpps-");
+    let runtime = directory.path();
+    fs::write(runtime.join("preview-soak"), "").unwrap();
+    let config = runtime.join("config.toml");
+    fs::write(
+        &config,
+        "[general]\nshell='/bin/sh'\nrender_interval_ms=1\n[plugins]\nenabled=true\n",
+    )
+    .unwrap();
+    let session = unique("preview");
+    create_detached(runtime, &config, &session);
+    let _guard = SessionGuard {
+        runtime: runtime.to_path_buf(),
+        name: session.clone(),
+    };
+    let outer = OuterWindow::start(100, 30);
+    let _client = Client::attach(runtime, &session, 100, 30, "", &outer.environment);
+    wait_for_clients(runtime, &config, &session, "presenter", |listing| {
+        !listing["presenter_client_id"].is_null()
+    });
+    let command = format!(
+        "VVMUX_TEST_COMMANDS='{}' '{}' --exact multi_client::raster_producer_child --ignored --nocapture",
+        runtime.display(),
+        std::env::current_exe().unwrap().display()
+    );
+    let opened = json(message(
+        runtime,
+        &config,
+        &session,
+        &["run", &command, "--hold", "--pane-id", "1"],
+    ));
+    let pane = opened["pane_id"].as_u64().unwrap();
+    wait_for_colors(&outer, &[10, 20]);
+    let driver =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plugin_preview_soak.py");
+    let status = std::process::Command::new("python3")
+        .arg(driver)
+        .arg(env!("CARGO_BIN_EXE_vvmux"))
+        .arg(runtime)
+        .arg(&config)
+        .arg(&session)
+        .arg(pane.to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "plugin preview soak failed: {status}");
 }

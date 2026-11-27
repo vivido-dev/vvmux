@@ -20,6 +20,7 @@ impl SessionActor {
         cancel: crate::platform::ConnectionCancel,
         request: AutomationRequest,
     ) {
+        let _handler = crate::logging::Timing::start("handler", request.method.name());
         let mut target = AutomationReplyTarget {
             client_id,
             request_id: request.id,

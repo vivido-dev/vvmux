@@ -329,6 +329,7 @@ fn context(operation: &str, error: io::Error) -> io::Error {
 pub fn connect(name: &str) -> io::Result<(ipc::RecordReader, SharedWriter)> {
     let paths = RuntimePaths::for_session(name)?;
     let stream = platform::connect_session(&paths.socket)?;
+    let _preface = crate::logging::Timing::start("preface", "connect");
     ipc::establish(stream, ChannelKind::Control)
         .map_err(|error| describe_peer_version(&paths, error))
 }
@@ -392,9 +393,18 @@ fn handle_client(stream: Transport, actor: ActorHandle) {
     }
     let id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
     while let Ok(message) = reader.recv_client() {
+        let queued = if let ClientMessage::Automation(request) = &message {
+            Some(crate::logging::Timing::start(
+                "actor_queue",
+                request.method.name(),
+            ))
+        } else {
+            None
+        };
         if actor
             .sender
             .send(ActorEvent::Client {
+                queued,
                 id,
                 writer: std::sync::Arc::clone(&writer),
                 cancel: cancel.clone(),

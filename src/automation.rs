@@ -1138,8 +1138,10 @@ pub fn run(
         send_request(&writer, request)?;
         return stream_events(&mut reader, id);
     }
+    let round_trip = crate::logging::Timing::start("round_trip", request.method.name());
     send_request(&writer, request.clone())?;
     let result = response_result(receive_response(&mut reader, request.id)?)?;
+    drop(round_trip);
     match output {
         Output::Silent => Ok(()),
         Output::Text => {

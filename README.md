@@ -232,7 +232,10 @@ a different session with different, possibly destructive, side effects.
 
 ## Plans
 
-`run-plan` runs a bounded list of steps over **one** connection, with results flowing between them:
+Use `run-plan` for repeated automation. It shares one process and connection across a bounded
+list of steps and passes results between them. On an Apple M4, a plan took 23 ms median for
+16 layout reads and 43 ms for 16 pane creation/close operations. The same sequences of separate
+CLI calls took 426 ms and 434 ms. [Reproduce the measurement](benches/automation_timing.py)
 
 ```sh
 vvmux msg run-plan --file work.json               # execute
@@ -1528,6 +1531,13 @@ same file, so one file shows both sides. Each line carries a UTC timestamp, the 
 connect retries, attach rejections, media-bridge failures, the error a command exits with, and
 panics. Pane contents and keystrokes are never logged, but paths and session names are, so review
 the file before sharing it. The file is never rotated or truncated.
+
+Trace logs include `automation.timing` records with a phase, method name and elapsed nanoseconds.
+The client measures the request round trip. The server measures the actor queue and synchronous
+handler separately. For waits, handler time covers registration. Unix clients also record socket
+connection and peer-owner validation. PTY spawn, relayout, snapshot capture and background
+snapshot writes have their own phases. The repeatable macOS measurement is in
+[the automation timing fixture](benches/automation_timing.py).
 
 ## Windows troubleshooting
 

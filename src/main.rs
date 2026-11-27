@@ -348,7 +348,19 @@ fn main() {
 }
 
 fn main_entry() {
-    if let Err(error) = run(Cli::parse()) {
+    // Capture entry before clap or the logger starts. The wall timestamp aligns an external
+    // process launcher with entry; intra-process intervals use the monotonic clock.
+    let entered = std::time::SystemTime::now();
+    let start = std::time::Instant::now();
+    let cli = Cli::parse();
+    let parsed = start.elapsed();
+    let result = run(cli);
+    log::trace!(event = "process.timing",
+        entered_unix_us = u64::try_from(entered.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros()).unwrap_or(u64::MAX),
+        parse_ns = u64::try_from(parsed.as_nanos()).unwrap_or(u64::MAX),
+        elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        "process timing");
+    if let Err(error) = result {
         log::error!(
             event = "process.exit.failure",
             error:% = error,

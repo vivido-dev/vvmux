@@ -1973,16 +1973,56 @@ fn install_git(
             "Git staging path exists",
         ));
     }
-    let mut command = Command::new("git");
-    command.args(["clone", "--quiet", "--depth", "1"]);
-    if let Some(git_ref) = git_ref {
-        validate_git_ref(git_ref)?;
-        command.args(["--branch", git_ref]);
+    if let Some(reference) = git_ref {
+        validate_git_ref(reference)?;
     }
-    let status = command.arg(source).arg(&checkout).status()?;
-    if !status.success() {
+    // Git's clone --branch accepts branches and tags, but not commit object IDs. Fetch a
+    // full object ID directly so an immutable revision can also name a non-tip commit.
+    let pinned = git_ref.filter(|reference| {
+        matches!(reference.len(), 40 | 64) && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
+    });
+    let fetch = || -> io::Result<()> {
+        let checked = |command: &mut Command| -> io::Result<()> {
+            if command.status()?.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other("git checkout failed"))
+            }
+        };
+        if let Some(commit) = pinned {
+            let mut init = Command::new("git");
+            init.args(["init", "--quiet"]);
+            if commit.len() == 64 {
+                init.arg("--object-format=sha256");
+            }
+            checked(init.arg(&checkout))?;
+            checked(Command::new("git").arg("-C").arg(&checkout).args([
+                "fetch",
+                "--quiet",
+                "--depth",
+                "1",
+                "--no-tags",
+                source,
+                commit,
+            ]))?;
+            checked(Command::new("git").arg("-C").arg(&checkout).args([
+                "checkout",
+                "--quiet",
+                "--detach",
+                "FETCH_HEAD",
+            ]))
+        } else {
+            let mut clone = Command::new("git");
+            clone.args(["clone", "--quiet", "--depth", "1"]);
+            if let Some(reference) = git_ref {
+                clone.args(["--branch", reference]);
+            }
+            checked(clone.arg(source).arg(&checkout))
+        }
+    };
+    if let Err(error) = fetch() {
         let _ = remove_known_tree(&paths.packages, &checkout);
-        return Err(io::Error::other("git clone failed"));
+        return Err(error);
     }
     let output = Command::new("git")
         .args([
@@ -1997,6 +2037,10 @@ fn install_git(
         return Err(io::Error::other("git rev-parse failed"));
     }
     let commit = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if pinned.is_some_and(|expected| !expected.eq_ignore_ascii_case(&commit)) {
+        remove_known_tree(&paths.packages, &checkout)?;
+        return Err(invalid("Git checkout does not match the pinned commit"));
+    }
     let result = install_local(
         paths,
         &checkout,
@@ -3137,16 +3181,9 @@ impl NativeService {
             let request_id = self.next_request_id;
             let _ = self.write(&NativeMessage::Shutdown { request_id });
             let deadline = Instant::now() + NATIVE_SHUTDOWN_GRACE;
-            if wait_until(&mut self.child, deadline)
-                .ok()
-                .flatten()
-                .is_none()
-            {
-                terminate_process_tree(&mut self.child, self.process_id, &self.process_tree);
-            }
-        } else if self.child.try_wait().ok().flatten().is_none() {
-            terminate_process_tree(&mut self.child, self.process_id, &self.process_tree);
+            let _ = wait_until(&mut self.child, deadline);
         }
+        terminate_process_tree(&mut self.child, self.process_id, &self.process_tree);
         self.writer.take();
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
@@ -3526,59 +3563,57 @@ fn run_one_shot(
     if let Some(session_instance) = context.session_instance {
         command.env("VVMUX_SESSION_INSTANCE", session_instance);
     }
+    let body = serde_json::to_vec(input).map_err(io::Error::other)?;
+    if body.len() > MAX_ACTION_OUTPUT {
+        return Err(invalid("schema_invalid: action input exceeds 1 MiB"));
+    }
     let mut child = command.spawn()?;
     let process_id = child.id();
     let process_tree = attach_process_tree(&mut child)?;
     let mut stdin = child.stdin.take().unwrap();
-    let body = serde_json::to_vec(input).map_err(io::Error::other)?;
-    if body.len() > MAX_ACTION_OUTPUT {
-        terminate_process_tree(&mut child, process_id, &process_tree);
-        return Err(invalid("schema_invalid: action input exceeds 1 MiB"));
-    }
-    // An action that ignores its input closes stdin and may exit before the write lands, which
-    // fails the write with `BrokenPipe`. That is the child's normal behaviour, not an error: let it
-    // run to completion so its exit status, stderr, and stdout decide the outcome.
-    match stdin.write_all(&body) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
-        Err(error) => {
-            terminate_process_tree(&mut child, process_id, &process_tree);
-            return Err(error);
-        }
-    }
-    drop(stdin);
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    // A child may never read stdin or may fill stdout before reading its request. Keep all
+    // three pipes independent so the supervising worker can always enforce the deadline.
+    let input_writer = thread::spawn(move || stdin.write_all(&body));
     let stdout_reader = thread::spawn(move || read_capped(stdout, MAX_ACTION_OUTPUT));
     let stderr_reader = thread::spawn(move || read_capped(stderr, MAX_LOG_OUTPUT));
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let outcome = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(error) => break Err(error),
         }
         if context
             .cancel
             .is_some_and(|cancel| cancel.load(Ordering::Acquire))
         {
-            terminate_process_tree(&mut child, process_id, &process_tree);
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            return Err(invalid("cancelled: plugin invocation was cancelled"));
+            break Err(invalid("cancelled: plugin invocation was cancelled"));
         }
         if Instant::now() >= deadline {
-            terminate_process_tree(&mut child, process_id, &process_tree);
-            let _ = stdout_reader.join();
-            let _ = stderr_reader.join();
-            return Err(invalid("timeout: plugin action exceeded its deadline"));
+            break Err(invalid("timeout: plugin action exceeded its deadline"));
         }
         thread::sleep(EXIT_POLL_INTERVAL);
     };
+    // The leader can exit while a helper still owns an inherited pipe. Retire its whole
+    // process tree before joining any pipe worker, including on normal completion.
+    terminate_process_tree(&mut child, process_id, &process_tree);
+    let input = input_writer
+        .join()
+        .map_err(|_panic| io::Error::other("stdin writer panicked"))?;
     let stdout = stdout_reader
         .join()
         .map_err(|_panic| io::Error::other("stdout reader panicked"))??;
     let stderr = stderr_reader
         .join()
         .map_err(|_panic| io::Error::other("stderr reader panicked"))??;
+    let status = outcome?;
+    if let Err(error) = input
+        && error.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(error);
+    }
     if !status.success() {
         return Err(io::Error::other(format!(
             "runtime_crashed: plugin exited with {status}: {}",
@@ -3769,17 +3804,27 @@ fn terminate_process_tree(
         // The plugin was started with `setsid`, so its PID is also its process-group ID.
         let _ = process_tree;
         let group = -(process_id as i32);
-        // SAFETY: `kill` has no memory-safety preconditions; a negative PID addresses a group.
-        unsafe { libc::kill(group, libc::SIGTERM) };
-        let grace = Instant::now() + PLUGIN_TERMINATE_GRACE;
-        while Instant::now() < grace {
-            if child.try_wait().ok().flatten().is_some() {
-                return;
+        // SAFETY: Negative process IDs address the group created for this exact worker.
+        if unsafe { libc::kill(group, libc::SIGTERM) } == 0 {
+            let grace = Instant::now() + PLUGIN_TERMINATE_GRACE;
+            loop {
+                // Reap the leader if it exited, then check for live group members. A helper
+                // may still own a pipe and may need the final signal after the grace period.
+                let _ = child.try_wait();
+                // SAFETY: Signal zero checks the same private process group without signalling it.
+                if unsafe { libc::kill(group, 0) } == -1
+                    && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+                if Instant::now() >= grace {
+                    // SAFETY: The group still belongs to the worker's descendants.
+                    unsafe { libc::kill(group, libc::SIGKILL) };
+                    break;
+                }
+                thread::sleep(EXIT_POLL_INTERVAL);
             }
-            thread::sleep(EXIT_POLL_INTERVAL);
         }
-        // SAFETY: as above.
-        unsafe { libc::kill(group, libc::SIGKILL) };
         let _ = child.wait();
     }
     #[cfg(windows)]
@@ -4460,6 +4505,49 @@ process = {{ executables = ["{agent_id}"], argv_contains = [] }}
         cancel_thread.join().unwrap();
         assert!(result.unwrap_err().to_string().starts_with("cancelled:"));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_worker_reaps_its_helper_and_nonreading_worker_times_out() {
+        let context = || OneShotContext {
+            session: Some("test"),
+            plugin_id: "dev.example",
+            cancel: None,
+            session_instance: Some("worker"),
+        };
+        let started = Instant::now();
+        let value = run_one_shot(
+            Path::new("/"),
+            &[
+                "sh".into(),
+                "-c".into(),
+                "(trap '' TERM; exec sleep 8) & printf '{\"done\":true}'".into(),
+            ],
+            &serde_json::json!({}),
+            Duration::from_secs(5),
+            context(),
+        )
+        .unwrap();
+        assert_eq!(value, serde_json::json!({"done":true}));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a descendant retained the output pipe"
+        );
+        let started = Instant::now();
+        let error = run_one_shot(
+            Path::new("/"),
+            &["sleep".into(), "8".into()],
+            &serde_json::json!("x".repeat(512 * 1024)),
+            Duration::from_millis(100),
+            context(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().starts_with("timeout:"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "stdin blocked supervision"
+        );
     }
 
     #[test]

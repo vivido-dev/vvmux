@@ -601,6 +601,7 @@ impl SessionActor {
         };
         // Every failure past `issue_pane_capability` must revoke it: the capability is already
         // minted, and leaving it live would let a dead pane's secret authenticate.
+        let spawn_timer = crate::logging::Timing::start("pty_spawn", "pane");
         let spawned = match spec.argv.as_deref() {
             Some([program, arguments @ ..]) => {
                 PtyProcess::spawn_argv(program, arguments, &cwd, 80, 22, &environment)
@@ -635,6 +636,7 @@ impl SessionActor {
             }
             None => PtyProcess::spawn(&shell, spec.command.as_deref(), &cwd, 80, 22, &environment),
         };
+        drop(spawn_timer);
         let parts = match spawned {
             Ok(parts) => parts,
             Err(error) => {
@@ -1163,6 +1165,7 @@ impl SessionActor {
     }
 
     pub(super) fn relayout(&mut self) {
+        let _timing = crate::logging::Timing::start("relayout", "pane");
         // Closing or moving the last visible tile exposes the newest remaining tile.
         for tab in &mut self.tabs {
             if !tab.collapsed.is_empty() {

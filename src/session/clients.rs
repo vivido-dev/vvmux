@@ -123,6 +123,7 @@ impl SessionActor {
                         // is a forced full repaint.
                         frame_id: 0,
                         acknowledged_frame: 0,
+                        retained_media_acknowledgements: 0,
                         rendered_session_sequence: 0,
                         frame_sequences: VecDeque::new(),
                         last_screen: None,
@@ -486,18 +487,25 @@ impl SessionActor {
             } => {
                 let primary =
                     self.is_presenter(id) && self.bridge_instance_id == Some(bridge_instance_id);
+                let replay = primary && self.retained_replay_inflight.remove(&source);
                 if primary {
                     self.retained_replay_requests.remove(&source);
-                    self.retained_replay_inflight.remove(&source);
                     if delivered {
                         self.vivid.complete_retained_hydration(source);
                     }
                 }
-                if let Some(client) = self.clients.get_mut(&id)
-                    && (primary
-                        || client.shared_visuals.bridge_instance == Some(bridge_instance_id))
-                    && client.shared_visuals.inflight.remove(&source)
+                let shared = self.clients.get_mut(&id).is_some_and(|client| {
+                    (primary || client.shared_visuals.bridge_instance == Some(bridge_instance_id))
+                        && client.shared_visuals.inflight.remove(&source)
+                });
+                if (shared || replay)
+                    && delivered
+                    && let Some(client) = self.clients.get_mut(&id)
                 {
+                    client.retained_media_acknowledgements =
+                        client.retained_media_acknowledgements.saturating_add(1);
+                }
+                if shared && let Some(client) = self.clients.get_mut(&id) {
                     if delivered {
                         self.vivid.complete_retained_hydration(source);
                     } else {
