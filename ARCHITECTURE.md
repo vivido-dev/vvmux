@@ -669,9 +669,11 @@ Only the recorded descriptions were available for the following results on 2026-
 ### Terminating file transfers
 
 A writable local foreground advertises file transfer only after its physical presenter accepts
-the profile. The hidden server then enables inner producer negotiation. A pane-wide grant
-follows focus for new offers. Switching between bound panes preserves the original destination of an accepted copy.
-Switching to an unbound pane withdraws the physical binding and currently cancels that copy. Replacing or detaching the foreground retires that attachment's transfers.
+`file-drop-v1` and `file-drop-withdraw-v1` profiles. The hidden server then enables inner
+producer negotiation. A pane-wide grant follows focus for new offers. Switching to an
+unbound pane withdraws the physical binding. A copy accepted before the focus change stays
+with its original receiver. Replacing or detaching the foreground retires that attachment's
+transfers.
 
 VVMX 29 carries a validated basename, declared length and owner descriptor, then one 16 KiB
 chunk per server request. Each attachment admits four transfers of up to one MiB each, with
