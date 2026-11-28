@@ -11,6 +11,9 @@ import subprocess
 import sys
 import time
 
+MAX_SOAK_SECONDS = 240
+MAX_RETAINED_JOBS = 200
+
 
 def worker(mode):
     if mode in ("blocked", "crashed", "oversized"):
@@ -23,8 +26,8 @@ def worker(mode):
     elif mode == "crashed":
         sys.exit(17)
     elif mode == "flood":
-        # A PTY emitting four MiB over a minute exercises the bounded event journal.
-        for _ in range(20 * 150):
+        # Keep the PTY producing for the entire measurement, including startup.
+        for _ in range(20 * (MAX_SOAK_SECONDS + 30)):
             print("x" * 4095, flush=True)
             time.sleep(0.05)
     else:
@@ -35,8 +38,8 @@ def main():
     binary, directory, config, session, producer = sys.argv[1:]
     root = Path(directory)
     duration = int(os.environ.get("VVMUX_PREVIEW_SOAK_SECONDS", "60"))
-    if not 2 <= duration <= 120:
-        raise ValueError("soak duration must be between 2 and 120 seconds")
+    if not 2 <= duration <= MAX_SOAK_SECONDS:
+        raise ValueError(f"soak duration must be between 2 and {MAX_SOAK_SECONDS} seconds")
     env = dict(os.environ, HOME=directory, XDG_RUNTIME_DIR=directory, XDG_CONFIG_HOME=directory,
                XDG_STATE_HOME=str(root / "state"))
     env.pop("VVMUX_SESSION", None)
@@ -76,6 +79,7 @@ def main():
                            env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     samples = defaultdict(list)
     jobs = []
+    submitted = []
     statuses = Counter()
 
     def collect_job(job_id, mode):
@@ -118,10 +122,12 @@ def main():
         initial = delivered()
         iteration = 0
         start = time.monotonic()
+        rss_windows = defaultdict(list)
         while time.monotonic() - start < duration:
             for mode in modes:
                 job = cli("plugin", "invoke", "dev.preview.pressure/" + mode, "--target", session, "--detach")
                 jobs.append((job["job_id"], mode))
+                submitted.append(job["job_id"])
             before = msg("session-inspect")["session_sequence"]
             iteration += 1
             marker = "PREVIEW-" + str(iteration)
@@ -143,11 +149,25 @@ def main():
             while len(jobs) > 9:
                 collect_job(*jobs.pop(0))
             memory.append(rss())
+            rss_windows[int((time.monotonic() - start) // 30) * 30].append(memory[-1])
             time.sleep(0.3)
         final = delivered()
         assert final - initial >= iteration
         for job_id, mode in jobs:
             collect_job(job_id, mode)
+
+        # Completion order can differ from submission order. Query each job through
+        # the public CLI after every job settles and before submitting the kill-switch job.
+        retained = 0
+        for job_id in submitted:
+            result = subprocess.run([binary, "plugin", "job", "status", job_id], env=env,
+                                    capture_output=True, timeout=5)
+            if result.returncode == 0:
+                assert json.loads(result.stdout)["status"] in ("timed_out", "failed")
+                retained += 1
+            else:
+                assert b"job_not_found" in result.stderr, result.stderr.decode()
+        assert retained == min(len(submitted), MAX_RETAINED_JOBS), (retained, len(submitted))
 
         for mode in modes:
             assert (root / (mode + ".ran")).is_file(), f"{mode} never reached its worker"
@@ -185,8 +205,13 @@ def main():
         after = rss()
         print(json.dumps({"duration_seconds": duration, "checkpoints": len(samples["pty_echo_ms"]), "delivered": final - initial,
                          "jobs": {"/".join(k): v for k, v in statuses.items() if v},
+                         "job_retention": {"submitted": len(submitted), "retained": retained,
+                                           "evicted": len(submitted) - retained},
                          "worker_starts": {mode: len((root / (mode + ".ran")).read_text().splitlines()) for mode in modes},
                          "rss_kib": {"before": memory[0], "peak": max(memory), "after_disable": after},
+                         "rss_30s_windows": [{"start_s": start_s, "samples": len(values),
+                                              "min_kib": min(values), "max_kib": max(values)}
+                                             for start_s, values in sorted(rss_windows.items())],
                          "latency_ms": {k: {"p50": round(sorted(v)[math.ceil(len(v)*.5)-1], 3),
                                              "p95": round(sorted(v)[math.ceil(len(v)*.95)-1], 3),
                                              "max": round(max(v), 3)} for k, v in samples.items()}}, sort_keys=True))
