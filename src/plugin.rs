@@ -1796,6 +1796,22 @@ fn collect_dependency_sources(
     Ok(())
 }
 
+fn package_checkout_command() -> Command {
+    // The lock hashes installed bytes. Give text files a consistent default while
+    // letting the package's .gitattributes select CRLF or binary where needed.
+    let mut git = Command::new("git");
+    git.args([
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.eol=lf",
+        "-c",
+        "core.attributesFile=",
+    ])
+    .env("GIT_ATTR_NOSYSTEM", "1");
+    git
+}
+
 fn clone_dependency(paths: &PluginPaths, source: &str, id: &str) -> io::Result<(PathBuf, String)> {
     if !source.starts_with("https://") {
         return Err(invalid("dependency sources must use HTTPS"));
@@ -1810,7 +1826,7 @@ fn clone_dependency(paths: &PluginPaths, source: &str, id: &str) -> io::Result<(
             "dependency staging path exists",
         ));
     }
-    let status = Command::new("git")
+    let status = package_checkout_command()
         .args(["clone", "--quiet", "--depth", "1", source])
         .arg(&checkout)
         .status()?;
@@ -2005,14 +2021,14 @@ fn install_git(
                 source,
                 commit,
             ]))?;
-            checked(Command::new("git").arg("-C").arg(&checkout).args([
+            checked(package_checkout_command().arg("-C").arg(&checkout).args([
                 "checkout",
                 "--quiet",
                 "--detach",
                 "FETCH_HEAD",
             ]))
         } else {
-            let mut clone = Command::new("git");
+            let mut clone = package_checkout_command();
             clone.args(["clone", "--quiet", "--depth", "1"]);
             if let Some(reference) = git_ref {
                 clone.args(["--branch", reference]);
