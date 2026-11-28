@@ -3658,6 +3658,11 @@ fn trusted_command(
             command.env(key, value);
         }
     }
+    #[cfg(windows)]
+    // Native runtimes use this to locate system libraries after the environment is cleared.
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
     command.env("VVMUX_PLUGIN_ID", plugin_id);
     if let Some(session) = session {
         command.env("VVMUX_SESSION", session);
@@ -4564,6 +4569,111 @@ process = {{ executables = ["{agent_id}"], argv_contains = [] }}
             started.elapsed() < Duration::from_secs(5),
             "stdin blocked supervision"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelling_windows_worker_reaps_its_descendant_and_preserves_peer() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let argv = |owner: &str| {
+            let script = format!(
+                r"$Shell = Join-Path $PSHOME 'powershell.exe'
+$Owner = '{owner}'
+$ErrorActionPreference = 'Stop'
+$helper = Start-Process -FilePath $Shell -ArgumentList '-NoProfile', '-Command', 'Start-Sleep -Seconds 15' -NoNewWindow -PassThru
+Set-Content ($Owner + '.pid') $helper.Id
+while (!(Test-Path ($Owner + '.done'))) {{ Start-Sleep -Milliseconds 20 }}
+@{{completed=$true}} | ConvertTo-Json -Compress
+"
+            )
+            .lines()
+            .collect::<Vec<_>>()
+            .join("; ");
+            vec![
+                shell.to_str().unwrap().into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                script,
+            ]
+        };
+        let descendant = |owner: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let pid = loop {
+                if let Ok(contents) = fs::read_to_string(root.join(format!("{owner}.pid")))
+                    && let Ok(pid) = contents.trim().parse::<u32>()
+                {
+                    break pid;
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(EXIT_POLL_INTERVAL);
+            };
+            // SAFETY: OpenProcess returns a new handle with wait access for the fixture child.
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            assert!(!handle.is_null());
+            // SAFETY: transfer the newly opened handle to its sole owner.
+            Some(unsafe { OwnedHandle::from_raw_handle(handle) })
+        };
+        let wait = |process: &OwnedHandle, timeout| {
+            // SAFETY: the process handle remains open during this bounded wait.
+            unsafe { WaitForSingleObject(process.as_raw_handle(), timeout) }
+        };
+        let cancelled = AtomicBool::new(false);
+        let invoke = |owner, cancel| {
+            run_one_shot(
+                root,
+                &argv(owner),
+                &serde_json::json!({"payload": "x".repeat(512 * 1024)}),
+                Duration::from_secs(8),
+                OneShotContext {
+                    session: Some("test"),
+                    plugin_id: "dev.example",
+                    cancel,
+                    session_instance: Some(owner),
+                },
+            )
+        };
+        thread::scope(|scope| {
+            let first = scope.spawn(|| invoke("first", Some(&cancelled)));
+            let peer = scope.spawn(|| invoke("peer", None));
+            let (Some(first_child), Some(peer_child)) = (descendant("first"), descendant("peer"))
+            else {
+                panic!(
+                    "workers did not start helpers: first={:?}, peer={:?}",
+                    first.join(),
+                    peer.join()
+                );
+            };
+            cancelled.store(true, Ordering::Release);
+            assert!(
+                first
+                    .join()
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .starts_with("cancelled:")
+            );
+            assert_eq!(wait(&first_child, 1_000), WAIT_OBJECT_0);
+            assert_eq!(wait(&peer_child, 0), WAIT_TIMEOUT);
+
+            fs::write(root.join("peer.done"), b"").unwrap();
+            assert_eq!(
+                peer.join().unwrap().unwrap(),
+                serde_json::json!({"completed": true})
+            );
+            assert_eq!(wait(&peer_child, 1_000), WAIT_OBJECT_0);
+        });
     }
 
     #[test]
