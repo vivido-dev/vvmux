@@ -1,8 +1,8 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use super::{PtyParts, input};
+use vivid_sdk::terminal_input_carrier::{Frame, LEGACY_CHUNK};
+
+use super::{PtyInput, PtyParts, input};
 
 /// How long a pane's process group gets between SIGHUP and SIGKILL.
 ///
@@ -41,9 +43,14 @@ impl fmt::Debug for PtyControl {
 }
 
 struct ControlInner {
-    resize: File,
+    endpoint: TerminalEndpoint,
     process_group: i32,
     terminating: AtomicBool,
+}
+
+enum TerminalEndpoint {
+    Master(File),
+    Helper(PtyInput),
 }
 
 impl Drop for ControlInner {
@@ -90,9 +97,18 @@ impl PtyControl {
     /// Return the process group that currently owns the terminal, if any.
     #[must_use]
     pub fn foreground_process_group_id(&self) -> Option<u32> {
-        // SAFETY: `resize` is an open PTY master descriptor owned by `self` for this whole call.
-        let group = unsafe { libc::tcgetpgrp(self.inner.resize.as_raw_fd()) };
+        let TerminalEndpoint::Master(master) = &self.inner.endpoint else {
+            return None;
+        };
+        // SAFETY: master stays open throughout the call.
+        let group = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
         u32::try_from(group).ok().filter(|group| *group != 0)
+    }
+
+    /// Whether a separate process owns the PTY and its input arbiter.
+    #[must_use]
+    pub fn is_helper_backed(&self) -> bool {
+        matches!(self.inner.endpoint, TerminalEndpoint::Helper(_))
     }
 
     /// Resize the terminal to `columns` by `rows` cells, without pixel dimensions.
@@ -124,6 +140,17 @@ impl PtyControl {
                 "zero PTY dimensions",
             ));
         }
+        let master = match &self.inner.endpoint {
+            TerminalEndpoint::Master(master) => master,
+            TerminalEndpoint::Helper(input) => {
+                return input.send_frame(&Frame::Size {
+                    columns,
+                    lines: rows,
+                    cell_width: (pixel_width / columns).max(1),
+                    cell_height: (pixel_height / rows).max(1),
+                });
+            }
+        };
         let size = libc::winsize {
             ws_row: rows,
             ws_col: columns,
@@ -132,13 +159,7 @@ impl PtyControl {
         };
         // SAFETY: `resize` is an open PTY master descriptor, and `TIOCSWINSZ` reads exactly one
         // `winsize` from the pointer, which refers to a live local for the duration of the call.
-        let result = unsafe {
-            libc::ioctl(
-                self.inner.resize.as_raw_fd(),
-                libc::TIOCSWINSZ,
-                &raw const size,
-            )
-        };
+        let result = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) };
         if result == -1 {
             Err(io::Error::last_os_error())
         } else {
@@ -323,6 +344,42 @@ fn spawn_command(
         .stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(slave_file));
+    configure_environment(&mut builder, environment);
+    // `TIOCSCTTY` is narrower than the native ioctl type on macOS.
+    #[allow(
+        clippy::useless_conversion,
+        reason = "ioctl constant widths vary by platform"
+    )]
+    let set_controlling_terminal = libc::TIOCSCTTY.into();
+    // SAFETY: the slave stays open through spawn, and the hook uses async-signal-safe calls.
+    unsafe {
+        builder.pre_exec(move || {
+            if libc::setsid() == -1 || libc::ioctl(slave_fd, set_controlling_terminal, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    };
+    let child = builder.spawn()?;
+    let process_group = child.id() as i32;
+    let reader = master_file.try_clone()?;
+    let resize = master_file.try_clone()?;
+    Ok(PtyParts {
+        child_pid: child.id(),
+        reader,
+        input: input(master_file)?,
+        control: PtyControl {
+            inner: Arc::new(ControlInner {
+                endpoint: TerminalEndpoint::Master(resize),
+                process_group,
+                terminating: AtomicBool::new(false),
+            }),
+        },
+        waiter: PtyWaiter { child },
+    })
+}
+
+fn configure_environment(builder: &mut Command, environment: &[(String, String)]) {
     builder.env_remove("VIVID_ENDPOINT");
     builder.env_remove("VIVID_ENDPOINT_BULK");
     builder.env_remove("VIVID_ENDPOINT_REALTIME");
@@ -346,38 +403,57 @@ fn spawn_command(
     for (key, value) in environment {
         builder.env(key, value);
     }
-    // `TIOCSCTTY` is `c_uint` on macOS but already the request type elsewhere, so this widening
-    // is a no-op on Linux.
-    #[allow(
-        clippy::useless_conversion,
-        reason = "the conversion is needed only on targets whose constant is narrower"
-    )]
-    let set_controlling_terminal = libc::TIOCSCTTY.into();
-    // SAFETY: the hook runs in the forked child before `exec`, where only async-signal-safe work
-    // is permitted. It calls only `setsid` and `ioctl`, and reports failure through
-    // `last_os_error`, which reads `errno` without allocating; `slave_fd` stays open in the child
-    // because the parent holds it until `spawn` returns. `std` forwards only the raw OS error to
-    // the parent, so a formatted message here would be both unsafe and invisible.
-    unsafe {
-        builder.pre_exec(move || {
-            if libc::setsid() == -1 || libc::ioctl(slave_fd, set_controlling_terminal, 0) == -1 {
-                return Err(io::Error::last_os_error());
+    builder.env_remove("VIVIDO_TERMINAL_INPUT_ENDPOINT");
+    builder.env_remove("VIVIDO_TERMINAL_INPUT_ROOT_SECRET");
+}
+
+pub(super) fn spawn_helper(
+    program: &OsStr,
+    arguments: &[impl AsRef<OsStr>],
+    cwd: &Path,
+    columns: u16,
+    rows: u16,
+    environment: &[(String, String)],
+) -> io::Result<PtyParts> {
+    let mut builder = Command::new("vvssh");
+    builder
+        .arg("--__pane-input-helper")
+        .arg(program)
+        .args(arguments);
+    builder.current_dir(cwd).process_group(0);
+    configure_environment(&mut builder, environment);
+    let (output, child_stdout) = std::io::pipe()?;
+    let (child_stdin, mut writer) = std::io::pipe()?;
+    builder
+        .stdin(child_stdin)
+        .stdout(child_stdout)
+        .stderr(Stdio::null());
+    let input = PtyInput::start_writer(move |message| {
+        if message.preframed {
+            writer.write_all(&message.bytes)?;
+        } else {
+            for chunk in message.bytes.chunks(LEGACY_CHUNK) {
+                Frame::Legacy(chunk.to_vec()).write(&mut writer)?;
             }
-            Ok(())
-        })
-    };
+        }
+        Ok(())
+    })?;
+    input.send_frame(&Frame::Size {
+        columns,
+        lines: rows,
+        cell_width: 1,
+        cell_height: 1,
+    })?;
+    input.send_frame(&Frame::Focus(false))?;
     let child = builder.spawn()?;
-    let process_group = child.id() as i32;
-    let reader = master_file.try_clone()?;
-    let resize = master_file.try_clone()?;
     Ok(PtyParts {
-        child_pid: process_group as u32,
-        reader,
-        input: input(master_file)?,
+        child_pid: child.id(),
+        reader: File::from(OwnedFd::from(output)),
+        input: input.clone(),
         control: PtyControl {
             inner: Arc::new(ControlInner {
-                resize,
-                process_group,
+                endpoint: TerminalEndpoint::Helper(input),
+                process_group: child.id() as i32,
                 terminating: AtomicBool::new(false),
             }),
         },
@@ -405,15 +481,12 @@ mod tests {
             .resize_with_pixels(100, 30, 1200, 600)
             .unwrap();
         let mut size = std::mem::MaybeUninit::<libc::winsize>::uninit();
-        // SAFETY: the descriptor is the pane's open PTY master, and `TIOCGWINSZ` writes exactly
-        // one `winsize` into the uninitialized local.
-        let result = unsafe {
-            libc::ioctl(
-                parts.control.inner.resize.as_raw_fd(),
-                libc::TIOCGWINSZ,
-                size.as_mut_ptr(),
-            )
+        let TerminalEndpoint::Master(master) = &parts.control.inner.endpoint else {
+            unreachable!()
         };
+        // SAFETY: the descriptor belongs to the live pane and the result buffer is writable.
+        let result =
+            unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCGWINSZ, size.as_mut_ptr()) };
         assert_ne!(result, -1);
         // SAFETY: the successful `TIOCGWINSZ` above initialized every field.
         let size = unsafe { size.assume_init() };

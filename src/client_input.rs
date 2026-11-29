@@ -403,6 +403,71 @@ impl Default for PrefixParser {
 }
 
 impl PrefixParser {
+    #[cfg(unix)]
+    pub(crate) fn reset_typed_input(&mut self) {
+        self.prefix = false;
+        self.suppressed_kitty_releases
+            .retain(|code| *code <= 0x10_ffff);
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn typed_key(
+        &mut self,
+        key: &vivid_protocol::terminal_input::Key,
+    ) -> (bool, Vec<ParsedInput>) {
+        use vivid_protocol::terminal_input::KeyPhase;
+        // Keep typed physical usages separate from legacy Unicode key codes.
+        let usage = 0x11_0000 + u32::from(key.usage);
+        match key.phase {
+            KeyPhase::Release => return (!self.suppressed_kitty_releases.remove(&usage), vec![]),
+            KeyPhase::Repeat => return (!self.suppressed_kitty_releases.contains(&usage), vec![]),
+            KeyPhase::Press => {}
+        }
+        let prefix = vivid_gateway::terminal_input::control_byte(key)
+            .is_some_and(|byte| byte == self.prefix_byte);
+        if !(self.prefix || self.confirm_close || prefix)
+            || matches!(
+                key.logical.as_str(),
+                "Shift" | "Control" | "Alt" | "AltGraph" | "Meta"
+            )
+        {
+            return (true, vec![]);
+        }
+        let mut commands = Vec::new();
+        let printable = key.logical.as_bytes();
+        let mut forward = false;
+        if prefix || printable.len() == 1 || key.logical == "Escape" {
+            let byte = if prefix {
+                self.prefix_byte
+            } else if key.logical == "Escape" {
+                27
+            } else {
+                printable[0]
+            };
+            self.handle_prefix_byte(byte, &[], &mut commands);
+            forward = commands
+                .iter()
+                .any(|command| matches!(command, ParsedInput::Input(_)));
+        } else if self.prefix {
+            if !self.direct
+                && let Some(direction) = match key.logical.as_str() {
+                    "ArrowUp" => Some(Direction::Up),
+                    "ArrowDown" => Some(Direction::Down),
+                    "ArrowLeft" => Some(Direction::Left),
+                    "ArrowRight" => Some(Direction::Right),
+                    _ => None,
+                }
+            {
+                commands.push(ParsedInput::Action(Action::Focus(direction)));
+            }
+            self.prefix = false;
+        }
+        if !forward && key.usage != 0 {
+            self.suppressed_kitty_releases.insert(usage);
+        }
+        (forward, commands)
+    }
+
     pub(crate) fn new(prefix_byte: u8, configured: &BTreeMap<String, String>) -> Self {
         Self::new_with_mode(prefix_byte, configured, false)
     }

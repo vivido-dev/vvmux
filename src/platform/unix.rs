@@ -322,6 +322,8 @@ fn scrub_daemon_environment(
             || matches!(
                 key_text.as_ref(),
                 "VIVIDO_SOCKET"
+                    | "VIVIDO_TERMINAL_INPUT_ENDPOINT"
+                    | "VIVIDO_TERMINAL_INPUT_ROOT_SECRET"
                     | "VVMIC_PREPARED"
                     | "VVMIC_LABEL"
                     | "VIVIDO_WINDOW_ID"

@@ -39,7 +39,8 @@ pub const MAGIC: &[u8; 4] = b"VVMX";
 /// Version 28 adds paced and render-verified mouse gestures, scoped output observations,
 /// terminal reset/respawn, and the physical-row limit for text waits.
 /// Version 29 carries attachment-scoped file offers and receiver-paced file chunks.
-pub const VERSION: u16 = 29;
+/// Version 30 scopes typed input to the attachment's current pane route.
+pub const VERSION: u16 = 30;
 /// Raised when a peer's preface carries a different [`VERSION`].
 ///
 /// A session server outlives the binary that spawned it, so rebuilding across a version bump
@@ -1464,6 +1465,16 @@ pub enum FileDropOutput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ClientMessage {
+    TerminalInputAvailable,
+    TerminalInputState {
+        route: u64,
+        active: bool,
+    },
+    TerminalInput {
+        route: u64,
+        sequence: u64,
+        event: vivid_sdk::terminal_input_carrier::Frame,
+    },
     FileDrop {
         bridge_instance_id: u64,
         message: FileDropInput,
@@ -1672,6 +1683,12 @@ pub struct WindowActionRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ServerMessage {
+    TerminalInputRoute(Option<u64>),
+    TerminalInputAdmission {
+        route: u64,
+        sequence: u64,
+        accepted: bool,
+    },
     FileDrop {
         bridge_instance_id: u64,
         message: FileDropOutput,

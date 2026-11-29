@@ -383,7 +383,7 @@ impl SessionActor {
         }
         let reply = osc52_reply(selection, &self.copy_buffer, terminator);
         if let Some(pane) = self.panes.get_mut(&pane_id) {
-            let _ = queue_pane_input(pane, &reply);
+            let _ = queue_terminal_reply(pane, &reply);
         }
     }
 
@@ -727,7 +727,7 @@ impl SessionActor {
             self.schedule_render();
         }
         if let Some(translated) = translated {
-            self.send_pane_input(pane_id, translated.as_bytes());
+            self.send_pane_terminal_report(pane_id, translated.as_bytes());
         }
     }
 
@@ -995,7 +995,7 @@ impl SessionActor {
         };
         let (x, y) =
             application_mouse_coordinates(mouse, pixels, content, display, modes.sgr_pixels);
-        self.send_pane_input(
+        self.send_pane_terminal_report(
             pane_id,
             format!("\x1b[<{button};{x};{y}{terminator}").as_bytes(),
         );
@@ -1052,7 +1052,7 @@ impl SessionActor {
             }
             let (x, y) =
                 application_mouse_coordinates(mouse, pixels, content, display, modes.sgr_pixels);
-            self.send_pane_input(
+            self.send_pane_terminal_report(
                 pane_id,
                 crate::agent_drive::encode_sgr_mouse(
                     button,
@@ -1327,6 +1327,14 @@ impl SessionActor {
         self.report_input_failure(pane_id, failure);
     }
 
+    fn send_pane_terminal_report(&mut self, pane_id: PaneId, bytes: &[u8]) {
+        let failure = self
+            .panes
+            .get_mut(&pane_id)
+            .and_then(|pane| queue_terminal_reply(pane, bytes));
+        self.report_input_failure(pane_id, failure);
+    }
+
     /// Tell each pane whose program enabled focus reporting whether it now holds focus.
     ///
     /// The client asks its own terminal for focus reports so the session can answer this, which
@@ -1353,7 +1361,7 @@ impl SessionActor {
                 continue;
             }
             let report: &[u8] = if holds_focus { b"\x1b[I" } else { b"\x1b[O" };
-            if let Some(failure) = queue_pane_input(pane, report) {
+            if let Some(failure) = queue_terminal_reply(pane, report) {
                 failures.push((*pane_id, failure));
             }
         }

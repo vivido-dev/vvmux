@@ -120,7 +120,7 @@ unicode-width.workspace = true
 url.workspace = true
 vivid_gateway.workspace = true
 vivid_protocol.workspace = true
-vivid_sdk = { workspace = true, features = ["presenter"] }
+vivid_sdk = { workspace = true, features = ["presenter", "terminal-input-carrier"] }
 vvmux-plugin-api.workspace = true
 vvte = { workspace = true, features = ["std", "ansi"] }
 wasmtime = { workspace = true, features = [

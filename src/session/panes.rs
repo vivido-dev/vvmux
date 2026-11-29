@@ -602,39 +602,67 @@ impl SessionActor {
         // Every failure past `issue_pane_capability` must revoke it: the capability is already
         // minted, and leaving it live would let a dead pane's secret authenticate.
         let spawn_timer = crate::logging::Timing::start("pty_spawn", "pane");
-        let spawned = match spec.argv.as_deref() {
-            Some([program, arguments @ ..]) => {
-                PtyProcess::spawn_argv(program, arguments, &cwd, 80, 22, &environment)
+        #[cfg(unix)]
+        let mut spawn_helper = None;
+        #[cfg(not(unix))]
+        let spawn_helper: Option<_> = None;
+        #[cfg(unix)]
+        if self.terminal_input_helper
+            && self.config.general.typed_input
+            && birth_metrics.is_some()
+            && spec.role == PaneRole::Core
+        {
+            let command = spec.argv.clone().or_else(|| {
+                spec.command
+                    .as_ref()
+                    .map(|command| vec![shell.clone(), "-c".into(), command.clone()])
+            });
+            if let Some(argv) = command
+                && let Some((program, arguments)) = argv.split_first()
+            {
+                spawn_helper =
+                    PtyProcess::spawn_helper(program, arguments, &cwd, 80, 22, &environment).ok();
             }
-            Some([]) => Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "pane argv must contain a program",
-            )),
-            None if self.config.general.microphone && birth_metrics.is_some() && cfg!(unix) => {
-                environment.push((
-                    "VVMIC_LABEL".into(),
-                    format!("{} pane {}", self.name, pane_id),
-                ));
-                let mut arguments = vec![
-                    OsString::from("run"),
-                    OsString::from("--"),
-                    shell.as_os_str().to_owned(),
-                ];
-                if let Some(command) = &spec.command {
-                    arguments.extend(["-c".into(), command.clone()]);
-                } else {
-                    arguments.push("-l".into());
+        }
+        let spawned = if let Some(parts) = spawn_helper {
+            Ok(parts)
+        } else {
+            match spec.argv.as_deref() {
+                Some([program, arguments @ ..]) => {
+                    PtyProcess::spawn_argv(program, arguments, &cwd, 80, 22, &environment)
                 }
-                PtyProcess::spawn_argv(
-                    std::ffi::OsStr::new("vvmic"),
-                    &arguments,
-                    &cwd,
-                    80,
-                    22,
-                    &environment,
-                )
+                Some([]) => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "pane argv must contain a program",
+                )),
+                None if self.config.general.microphone && birth_metrics.is_some() && cfg!(unix) => {
+                    environment.push((
+                        "VVMIC_LABEL".into(),
+                        format!("{} pane {}", self.name, pane_id),
+                    ));
+                    let mut arguments = vec![
+                        OsString::from("run"),
+                        OsString::from("--"),
+                        shell.as_os_str().to_owned(),
+                    ];
+                    if let Some(command) = &spec.command {
+                        arguments.extend(["-c".into(), command.clone()]);
+                    } else {
+                        arguments.push("-l".into());
+                    }
+                    PtyProcess::spawn_argv(
+                        std::ffi::OsStr::new("vvmic"),
+                        &arguments,
+                        &cwd,
+                        80,
+                        22,
+                        &environment,
+                    )
+                }
+                None => {
+                    PtyProcess::spawn(&shell, spec.command.as_deref(), &cwd, 80, 22, &environment)
+                }
             }
-            None => PtyProcess::spawn(&shell, spec.command.as_deref(), &cwd, 80, 22, &environment),
         };
         drop(spawn_timer);
         let parts = match spawned {

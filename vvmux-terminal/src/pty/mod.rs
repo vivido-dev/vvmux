@@ -17,7 +17,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 
 #[cfg(unix)]
@@ -65,6 +65,7 @@ pub struct PtyParts {
 struct InputBudget {
     items: AtomicUsize,
     bytes: AtomicUsize,
+    typed_input: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -104,14 +105,21 @@ impl PtyWritePermit {
     ///
     /// Returns an error if the report exceeds the reservation or the writer has closed.
     pub fn send(self, bytes: &[u8]) -> io::Result<()> {
-        self.submit(bytes, None)
+        self.submit(bytes, None, false)
     }
 
     fn submit(
         self,
         bytes: &[u8],
         completion: Option<mpsc::Sender<io::Result<()>>>,
+        preframed: bool,
     ) -> io::Result<()> {
+        if !preframed && self.charge.budget.typed_input.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pane has an exclusive keyboard route",
+            ));
+        }
         if bytes.len() > self.charge.bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -121,6 +129,8 @@ impl PtyWritePermit {
         let message = InputMessage {
             bytes: bytes.to_vec(),
             completion,
+            #[cfg(unix)]
+            preframed,
             charge: self.charge,
         };
         self.sender.try_send(message).map_err(|error| {
@@ -137,6 +147,8 @@ struct InputMessage {
     charge: InputCharge,
     bytes: Vec<u8>,
     completion: Option<mpsc::Sender<io::Result<()>>>,
+    #[cfg(unix)]
+    preframed: bool,
 }
 
 /// Bounded, non-blocking writer for a pane's terminal input.
@@ -144,6 +156,7 @@ struct InputMessage {
 /// A dedicated thread performs the blocking writes, so a child that stops reading its input
 /// fills this queue and makes further sends fail with [`io::ErrorKind::WouldBlock`] instead of
 /// blocking the caller.
+#[derive(Clone)]
 pub struct PtyInput {
     sender: mpsc::SyncSender<InputMessage>,
     budget: Arc<InputBudget>,
@@ -159,15 +172,23 @@ impl fmt::Debug for PtyInput {
 
 impl PtyInput {
     fn start(mut writer: File) -> io::Result<Self> {
+        Self::start_writer(move |message| {
+            writer
+                .write_all(&message.bytes)
+                .and_then(|()| writer.flush())
+        })
+    }
+
+    fn start_writer(
+        mut write: impl FnMut(&InputMessage) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<InputMessage>(INPUT_QUEUE_ITEMS);
         std::thread::Builder::new()
             .name("vvmux-pty-input".into())
             .spawn(move || {
                 while let Ok(mut message) = receiver.recv() {
                     message.charge.release_item();
-                    let result = writer
-                        .write_all(&message.bytes)
-                        .and_then(|()| writer.flush());
+                    let result = write(&message);
                     drop(message.charge);
                     if let Some(completion) = message.completion {
                         let reported = match &result {
@@ -224,7 +245,24 @@ impl PtyInput {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.reserve(bytes.len())?.submit(bytes, completion)
+        self.reserve(bytes.len())?.submit(bytes, completion, false)
+    }
+
+    /// Queue an already-framed request on a helper-backed pane.
+    ///
+    /// # Errors
+    /// Returns an error if the input queue is full, closed, or oversized.
+    #[cfg(unix)]
+    pub fn send_frame(&self, frame: &vivid_sdk::terminal_input_carrier::Frame) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        frame.write(&mut bytes)?;
+        self.reserve(bytes.len())?.submit(&bytes, None, true)
+    }
+
+    /// Refuse ordinary input writers while the authenticated keyboard route owns this pane.
+    #[cfg(unix)]
+    pub fn set_typed_input(&self, enabled: bool) {
+        self.budget.typed_input.store(enabled, Ordering::Release);
     }
 
     /// Reserve one input message and its maximum byte length before beginning a multi-step write.
@@ -283,6 +321,22 @@ impl Write for PtyInput {
 }
 
 impl PtyProcess {
+    /// Start a pipe-driven terminal helper and its isolated PTY.
+    ///
+    /// # Errors
+    /// Returns an I/O error when the helper cannot be started or configured.
+    #[cfg(unix)]
+    pub fn spawn_helper(
+        program: &OsStr,
+        arguments: &[impl AsRef<OsStr>],
+        cwd: &Path,
+        columns: u16,
+        rows: u16,
+        environment: &[(String, String)],
+    ) -> io::Result<PtyParts> {
+        unix::spawn_helper(program, arguments, cwd, columns, rows, environment)
+    }
+
     /// Start a pane process.
     ///
     /// With `command`, the shell runs that one command string and the pane ends when it does;

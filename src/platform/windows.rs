@@ -1720,6 +1720,8 @@ fn daemon_environment_from(
                 "SSH_AUTH_SOCK"
                     | "SSH_AGENT_PID"
                     | "VIVIDO_SOCKET"
+                    | "VIVIDO_TERMINAL_INPUT_ENDPOINT"
+                    | "VIVIDO_TERMINAL_INPUT_ROOT_SECRET"
                     | "VIVIDO_WINDOW_ID"
                     | "VIVIDO_SESSION"
                     | "TMUX"

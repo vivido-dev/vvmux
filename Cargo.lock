@@ -3422,6 +3422,7 @@ dependencies = [
  "log",
  "mio",
  "serde",
+ "serde_json",
  "sha2 0.11.0",
  "vivid_audio_output",
  "vivid_local_control",

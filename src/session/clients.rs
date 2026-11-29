@@ -117,6 +117,8 @@ impl SessionActor {
                         kitty_graphics,
                         reset_host_graphics: false,
                         read_only,
+                        #[cfg(unix)]
+                        terminal_input_available: false,
                         focused: true,
                         activity: self.client_activity,
                         // This client never received the session's earlier frames; its first frame
@@ -212,6 +214,40 @@ impl SessionActor {
                 if self.begin_client_input(id, false) {
                     self.input(bytes);
                 }
+            }
+            ClientMessage::TerminalInputAvailable => {
+                #[cfg(unix)]
+                if let Some(client) = self.clients.get_mut(&id) {
+                    client.terminal_input_available = !client.read_only;
+                }
+            }
+            ClientMessage::TerminalInputState { route, active } => {
+                #[cfg(unix)]
+                self.set_terminal_input_active(id, route, active);
+                #[cfg(not(unix))]
+                let _ = (route, active);
+            }
+            ClientMessage::TerminalInput {
+                route,
+                sequence,
+                event,
+            } => {
+                #[cfg(unix)]
+                {
+                    let accepted = self
+                        .route_terminal_input(id, route, sequence, event)
+                        .unwrap_or(false);
+                    crate::ipc::send(
+                        &writer,
+                        &ServerMessage::TerminalInputAdmission {
+                            route,
+                            sequence,
+                            accepted,
+                        },
+                    )?;
+                }
+                #[cfg(not(unix))]
+                let _ = (route, sequence, event);
             }
             ClientMessage::KeyInput { bytes, keys } => {
                 if self.begin_client_input(id, false) {

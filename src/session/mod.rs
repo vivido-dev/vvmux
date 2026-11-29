@@ -71,6 +71,8 @@ mod panes;
 mod persistence;
 mod presentations;
 mod render;
+#[cfg(unix)]
+mod terminal_input;
 mod waiters;
 mod window_actions;
 
@@ -625,6 +627,8 @@ struct AttachedClient {
     /// Clear the demoted presenter's host store once, before its next terminal repaint.
     reset_host_graphics: bool,
     read_only: bool,
+    #[cfg(unix)]
+    terminal_input_available: bool,
     /// Whether this client's host terminal holds focus. Assumed true at attach, because a client
     /// attaches into a focused window.
     focused: bool,
@@ -1227,6 +1231,24 @@ fn key_input_bytes<'a>(
 
 fn queue_pane_input(pane: &mut Pane, bytes: &[u8]) -> Option<InputFailure> {
     let error = pane.input.send(bytes).err()?;
+    Some(input_failure(pane, error))
+}
+
+fn queue_terminal_reply(pane: &mut Pane, bytes: &[u8]) -> Option<InputFailure> {
+    #[cfg(unix)]
+    if pane.control.is_helper_backed() {
+        use vivid_sdk::terminal_input_carrier::{Frame, LEGACY_CHUNK};
+        for chunk in bytes.chunks(LEGACY_CHUNK) {
+            if let Err(error) = pane.input.send_frame(&Frame::Reply(chunk.to_vec())) {
+                return Some(input_failure(pane, error));
+            }
+        }
+        return None;
+    }
+    queue_pane_input(pane, bytes)
+}
+
+fn input_failure(pane: &mut Pane, error: io::Error) -> InputFailure {
     let now = Instant::now();
     let warn = pane
         .last_input_warning
@@ -1234,10 +1256,10 @@ fn queue_pane_input(pane: &mut Pane, bytes: &[u8]) -> Option<InputFailure> {
     if warn {
         pane.last_input_warning = Some(now);
     }
-    Some(InputFailure {
+    InputFailure {
         warn,
         close: error.kind() == io::ErrorKind::BrokenPipe,
-    })
+    }
 }
 
 /// Keep a support reply and its DA sentinel in the same bounded PTY write when possible.
@@ -2045,6 +2067,10 @@ struct SessionActor {
     /// client claims the role, so a remote text viewer never starts pulling video because
     /// somebody else left.
     presenter: Option<u64>,
+    #[cfg(unix)]
+    terminal_input: terminal_input::Routes,
+    #[cfg(unix)]
+    terminal_input_helper: bool,
     /// The client whose message is being handled. Input routing, clipboard replies, and UI
     /// ownership consult it; it is `None` for automation, PTY output, and timers.
     current_client: Option<u64>,
@@ -2327,6 +2353,8 @@ pub fn start(options: SessionOptions) -> io::Result<ActorHandle> {
                 Arc::new(crate::agent::AgentCatalog::default()),
             )
         };
+    #[cfg(unix)]
+    let terminal_input_helper = config.general.typed_input && terminal_input::helper_available();
     let mut actor = SessionActor {
         name,
         session_instance,
@@ -2345,6 +2373,10 @@ pub fn start(options: SessionOptions) -> io::Result<ActorHandle> {
         clients: BTreeMap::new(),
         view: AttachmentView::Session,
         presenter: None,
+        #[cfg(unix)]
+        terminal_input: terminal_input::Routes::default(),
+        #[cfg(unix)]
+        terminal_input_helper,
         current_client: None,
         ui_owner: None,
         client_activity: 0,
@@ -3040,6 +3072,8 @@ impl SessionActor {
         // all move focus, so reconcile once here rather than at each of those call sites.
         self.sync_pane_focus();
         self.sync_client_input_mode();
+        #[cfg(unix)]
+        self.sync_terminal_input_route();
         self.current_client = None;
         if !self.owned_ui_active() {
             self.ui_owner = None;
@@ -3193,7 +3227,7 @@ impl SessionActor {
                 }
             }
             terminal_reply_batches(replies, |bytes| {
-                if let Some(failure) = queue_pane_input(pane, bytes) {
+                if let Some(failure) = queue_terminal_reply(pane, bytes) {
                     input_warning |= failure.warn;
                     input_closed |= failure.close;
                 }

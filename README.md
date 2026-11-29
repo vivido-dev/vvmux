@@ -1282,6 +1282,14 @@ Strict floating defaults live under `[floating]`: `default_width_percent` and
 at 60% by 60% by default, with a minimum 4-by-2 content area plus frame, and keep re-proportioning
 to those percentages as the host resizes until moved or resized by hand.
 
+## Opt-in Vivid terminal input
+
+Set `typed_input = true` under `[general]` to enable the native foreground route. Start a new
+session with a matching `vvssh` helper on `PATH`. Launch the mux directly in an opted-in Vivido
+PTY, and use `vvmux msg -t SESSION run 'exec vrowser --typed-input URL'` to open a participating
+command pane. A single writable attachment can use the route. Ordinary shell panes continue to
+receive legacy input. Start VVMX 30 clients and servers together.
+
 ## Configuration reload
 
 A running session picks up config edits without restarting. Three triggers reach the same

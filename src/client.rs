@@ -13,6 +13,8 @@ use vivid_protocol::auth::Secret32;
 use zeroize::Zeroizing;
 
 mod file_drops;
+#[cfg(unix)]
+mod terminal_input;
 #[path = "client/window_actions.rs"]
 mod window_actions;
 
@@ -220,6 +222,11 @@ pub fn attach(
         }),
         _ => None,
     };
+    #[cfg(unix)]
+    let mut typed = terminal_input::InputBridge::from_env(
+        client_config.general.typed_input && !join.read_only,
+        outer.as_ref().map(|outer| outer.root_secret.as_str()),
+    );
     let vivid = outer.is_some();
     let host_term = std::env::var_os("TERM");
     let host = crate::host_probe::classify(host_term.as_deref(), vivid);
@@ -259,6 +266,14 @@ pub fn attach(
     )?;
     log::info!(event = "client.attach.success", presenter = presenter; "attach accepted by server");
     let terminal = ClientTerminal::enter(kitty_graphics)?;
+    #[cfg(unix)]
+    if typed.available() {
+        send_client(&writer, &ClientMessage::TerminalInputAvailable)?;
+    }
+    let input_route = Arc::new(AtomicU64::new(0));
+    let reported_input_route = Arc::clone(&input_route);
+    #[cfg(unix)]
+    let (input_admissions, admitted_input) = mpsc::sync_channel(8);
 
     let stopped = Arc::new(AtomicBool::new(false));
     let ipc_cancel = reader.cancel_handle();
@@ -400,6 +415,19 @@ pub fn attach(
                     };
                 }
                 match message {
+                    ServerMessage::TerminalInputRoute(route) => {
+                        reported_input_route.store(route.unwrap_or_default(), Ordering::Release);
+                    }
+                    ServerMessage::TerminalInputAdmission {
+                        route,
+                        sequence,
+                        accepted,
+                    } => {
+                        #[cfg(unix)]
+                        let _ = input_admissions.try_send((route, sequence, accepted));
+                        #[cfg(not(unix))]
+                        let _ = (route, sequence, accepted);
+                    }
                     ServerMessage::Render {
                         frame_id,
                         session_sequence,
@@ -731,6 +759,16 @@ pub fn attach(
             while let Ok(bindings) = plugin_keymap_receiver.try_recv() {
                 parser.set_plugin_bindings(bindings);
             }
+            #[cfg(unix)]
+            if typed.poll(
+                input_route.load(Ordering::Acquire),
+                &mut parser,
+                &writer,
+                &admitted_input,
+            )? {
+                detach_requested_at = Some(Instant::now());
+                continue;
+            }
             let mut bytes = [0_u8; 4096];
             // A held bare Escape has to reach the pane on its own timescale, not on the idle poll
             // interval, or a modal editor appears to swallow the first press.
@@ -741,6 +779,12 @@ pub fn attach(
                 client_input::ESCAPE_DELAY
             } else {
                 INPUT_POLL_INTERVAL
+            };
+            #[cfg(unix)]
+            let poll = if typed.needs_poll() {
+                poll.min(Duration::from_millis(8))
+            } else {
+                poll
             };
             let initial_input = !typed_ahead.is_empty();
             let read = if initial_input {

@@ -1137,7 +1137,9 @@ fn handle_session_message(
         }
         // Browser input is already normalized by the web client and does not use the host TTY's
         // Kitty keyboard encoder.
-        ServerMessage::InputMode { .. }
+        ServerMessage::TerminalInputRoute(_)
+        | ServerMessage::TerminalInputAdmission { .. }
+        | ServerMessage::InputMode { .. }
         | ServerMessage::PluginKeymap { .. }
         | ServerMessage::Notify { .. }
         | ServerMessage::Pong

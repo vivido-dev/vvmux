@@ -62,6 +62,8 @@ impl Default for Session {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct General {
+    /// Give command panes a protected helper PTY for optional Vivid input.
+    pub typed_input: bool,
     /// Prepare a distinct remote microphone for newly spawned shell panes.
     pub microphone: bool,
     pub prefix: String,
@@ -301,6 +303,7 @@ impl Default for Panes {
 impl Default for General {
     fn default() -> Self {
         Self {
+            typed_input: false,
             microphone: false,
             prefix: "C-b".into(),
             shell: None,

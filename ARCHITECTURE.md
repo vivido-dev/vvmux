@@ -320,7 +320,7 @@ checked pixel dimensions; Windows accepts the same internal call and continues u
 This is the sole scoped PTY media exception in vvmux and does not change the Vivid wire stack.
 
 ```text
-Vivi → inner vvmux presenter → VVMX 29 → outer vvmux producer → Vivido
+Vivi → inner vvmux presenter → VVMX 30 → outer vvmux producer → Vivido
 ```
 
 
@@ -331,7 +331,18 @@ edit carries its full surface key, original editor and revision, and a sequence
 number. The native client and server share a monotonic clock. Serialization,
 IPC queueing and locking all consume the original one-second input lifetime.
 Clearing an excerpt retires its revisions. Detach and session replacement retire
-the attachment's grants and pending publications. Version 28 also carries the automation additions for pane lifecycle, paced mouse input, output observations and row-scoped text waits. Version 29 adds receiver-paced file transfers. Both binaries must use VVMX 29.
+the attachment's grants and pending publications. Version 28 also carries the automation additions for pane lifecycle, paced mouse input, output observations and row-scoped text waits. Version 29 adds receiver-paced file transfers. Version 30 adds attachment-scoped terminal input. Both binaries must use VVMX 30.
+
+### Foreground terminal input
+
+With `[general] typed_input = true`, new native command panes can use a protected PTY owned by
+the `vvssh` helper. A single writable native attachment obtains the outer typed grant for the
+focused helper pane. The session actor checks the attachment, pane route generation, and sequence
+before confirming admission to the pane's bounded queue. The helper owns the inner authenticated
+session, drain, grant generation, and receipts. A focus change or detach retires the old route
+and clears its held keys. Ordinary shell panes, unsupported helpers, and clients without the
+outer profile use the legacy PTY path. Multiple writable attachments, copy mode, synchronized
+input, and modal input use legacy input.
 
 Version 21 also carries bounded overlay host requests/replies and native input events. The inner
 presenter queues vector frames/assets as acknowledged media deliveries; retained rehydration
