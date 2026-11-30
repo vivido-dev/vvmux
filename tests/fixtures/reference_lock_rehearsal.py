@@ -133,12 +133,28 @@ def main():
             package, = [p for p in packages if p["id"] == "dev.vivido.reference." + name]
             assert package["source"] == "https://github.com/vivido-dev/vvmux-reference-" + name
             assert package["commit"] == revision and package["artifact_digest"] and package["manifest_digest"]
+
+        # Recreate the lock from an empty registry after every dependency's
+        # default branch has advanced. Install the frozen dependencies first.
+        pinned_env = installation("pinned", "false", "lf")
+        ordered = sorted(packages, key=lambda package: package["source"] == bundle)
+        for package in ordered:
+            run([mux, "plugin", "install", package["source"], "--ref", package["commit"], "--yes"], pinned_env)
+        assert lock(pinned_env) == clean, "pin replay did not recreate the reviewed lock"
+        run([mux, "plugin", "resolve", "--frozen"], pinned_env)
+
+        moving_env = installation("moving", "false", "lf")
+        run([mux, "plugin", "install", bundle, "--ref", bundle_revision, "--yes"], moving_env)
+        assert lock(moving_env) != clean, "pinning the bundle alone should follow moved dependencies"
+
         print(json.dumps({"fixture_git_commits": revisions, "locked_packages": len(packages),
                           "lock_sha256": hashlib.sha256(clean).hexdigest(),
                           "lock_packages": packages,
                           "checkout_settings": ["true/crlf", "false/lf", "false/crlf"],
                           "global_attributes_isolated": True,
                           "upgraded_to_reviewed_non_tip_commits": True,
+                          "fresh_install_from_frozen_refs": True,
+                          "bundle_pin_alone_followed_moved_dependencies": True,
                           "explicit_crlf_and_binary_preserved": True,
                           "frozen_refused_edited_line_endings": True,
                           "clean_equals_upgrade": True, "failed_update_preserved_registry_and_lock": True}))
