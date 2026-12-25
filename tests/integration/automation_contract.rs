@@ -181,6 +181,76 @@ exec /bin/sh
     }
 }
 
+/// A running `msg subscribe`, read on a worker so that a missing record fails instead of hanging.
+struct Subscriber {
+    child: std::process::Child,
+    records: std::sync::mpsc::Receiver<Value>,
+}
+
+impl Subscriber {
+    /// Subscribe to `names` and wait until the session has admitted the subscription.
+    fn start(fixture: &Fixture, names: &[&str]) -> Self {
+        use std::io::BufRead as _;
+        let mut arguments = vec!["subscribe", "--ready"];
+        for name in names {
+            arguments.extend(["--name", name]);
+        }
+        let mut child = fixture
+            .command()
+            .args(["msg", "--target", &fixture.name])
+            .args(arguments)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, records) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if sender.send(serde_json::from_str(&line).unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        let subscriber = Self { child, records };
+        let ready = subscriber.next();
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(
+            ready["session_instance"],
+            fixture.json(&["layout"])["session_instance"]
+        );
+        assert!(ready["latest_sequence"].is_u64());
+        subscriber
+    }
+
+    fn next(&self) -> Value {
+        self.records
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("no record arrived within 10s")
+    }
+
+    /// The payload of the next `name` event, passing over other events.
+    fn wait_for(&self, name: &str) -> Value {
+        loop {
+            let record = self.next();
+            assert_eq!(record["type"], "event", "waiting for {name}: {record}");
+            if record["name"] == name {
+                return record["payload"].clone();
+            }
+        }
+    }
+}
+
+impl Drop for Subscriber {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 fn private_directory(path: &Path) {
     fs::create_dir(path).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1935,4 +2005,331 @@ fn a_stalled_output_subscriber_leaves_peers_live_and_replay_reports_eviction() {
     let gap: Value = serde_json::from_str(&first.unwrap()).unwrap();
     assert_eq!(gap["type"], "gap");
     assert!(gap["to_sequence"].as_u64().unwrap() >= gap["from_sequence"].as_u64().unwrap());
+}
+
+/// A client that shows names must hear about every change to one, whoever made it.
+#[test]
+fn renames_and_view_changes_reach_subscribers() {
+    let fixture = Fixture::start("rename-events");
+    fixture.json(&["split", "horizontal", "--pane-id", "1"]);
+    let tab_id = fixture.json(&["layout"])["tabs"][0]["tab_id"].clone();
+    let events = Subscriber::start(&fixture, &["tab.renamed", "pane.renamed", "layout.changed"]);
+
+    fixture.json(&[
+        "rename-tab",
+        "--tab-id",
+        &tab_id.to_string(),
+        "--name",
+        "one",
+    ]);
+    let renamed = events.wait_for("tab.renamed");
+    assert_eq!(renamed["tab_id"], tab_id);
+    assert_eq!(renamed["tab_name"], "one");
+    assert!(renamed["previous_tab_name"].is_null(), "{renamed}");
+    fixture.json(&[
+        "rename-tab",
+        "--tab-id",
+        &tab_id.to_string(),
+        "--name",
+        "two",
+    ]);
+    assert_eq!(events.wait_for("tab.renamed")["previous_tab_name"], "one");
+    fixture.json(&["reset-tab-title", "--tab-id", &tab_id.to_string()]);
+    let renamed = events.wait_for("tab.renamed");
+    assert!(renamed["tab_name"].is_null(), "{renamed}");
+    assert_eq!(renamed["previous_tab_name"], "two");
+
+    fixture.json(&["pane-rename", "--pane-id", "1", "--name", "editor"]);
+    let renamed = events.wait_for("pane.renamed");
+    assert_eq!(renamed["pane_id"], 1);
+    assert_eq!(renamed["pane_name"], "editor");
+    assert!(renamed["previous_pane_name"].is_null(), "{renamed}");
+
+    // Setting the name it already has is not a change. Were it reported, it would arrive before
+    // the next pane's event.
+    fixture.json(&["pane-rename", "--pane-id", "1", "--name", "editor"]);
+    fixture.json(&["pane-rename", "--pane-id", "2", "--name", "tests"]);
+    assert_eq!(events.wait_for("pane.renamed")["pane_id"], 2);
+
+    // None of these splits or closes anything, but each changes what a client has to show.
+    let revision = || {
+        fixture.json(&["layout"])["layout_sequence"]
+            .as_u64()
+            .unwrap()
+    };
+    for change in [
+        &["sync-input", "--on"][..],
+        &["action", "toggle-sync-input"],
+        &["action", "toggle-zoom"],
+        &["action", "toggle-zoom"],
+        &["action", "collapse-pane"],
+        &["action", "restore-collapsed-pane"],
+        &["focus", "--pane-id", "1"],
+        &["action", "new-floating-pane"],
+        &["action", "toggle-pane-pinned"],
+    ] {
+        let before = revision();
+        assert!(fixture.msg(change).status.success(), "{change:?}");
+        // An event still on its way from the change before this one does not count.
+        while events.wait_for("layout.changed")["layout_revision"]
+            .as_u64()
+            .unwrap()
+            <= before
+        {}
+        assert!(revision() > before, "{change:?} left the layout revision");
+    }
+}
+
+/// Reordering tabs changes where they are and nothing else.
+#[test]
+fn a_tab_moves_and_the_active_one_stays_active() {
+    let fixture = Fixture::start("move-tab");
+    fixture.json(&["new-tab", "--name", "b"]);
+    fixture.json(&["new-tab", "--name", "c"]);
+    let order = || {
+        let layout = fixture.json(&["layout"]);
+        let tabs = layout["tabs"].as_array().unwrap();
+        (
+            tabs.iter()
+                .map(|tab| tab["tab_id"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            layout["active_tab_id"].as_u64().unwrap(),
+        )
+    };
+    let (tabs, active) = order();
+    let [first, second, third] = tabs[..] else {
+        panic!("expected three tabs: {tabs:?}");
+    };
+
+    let moved = fixture.json(&["move-tab", "--tab-id", &third.to_string(), "--index", "0"]);
+    assert_eq!(moved["tab_id"], third);
+    assert_eq!(moved["display_index"], 0);
+    assert_eq!(moved["previous_display_index"], 2);
+    assert_eq!(order(), (vec![third, first, second], active));
+
+    let moved = fixture.json(&["move-tab", "--tab-name", "b", "--index", "1"]);
+    assert_eq!(moved["previous_display_index"], 2);
+    assert_eq!(order(), (vec![third, second, first], active));
+
+    // Without a selector it is the active tab that moves.
+    fixture.json(&["move-tab", "--index", "2"]);
+    let (tabs, now_active) = order();
+    assert_eq!((tabs[2], now_active), (active, active));
+
+    let refused = fixture.msg(&["move-tab", "--index", "3"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("invalid_params"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let stale = fixture.msg(&["move-tab", "--index", "0", "--expect-layout", "0"]);
+    assert!(!stale.status.success(), "a stale layout guard was ignored");
+    assert_eq!(order(), (tabs, now_active));
+}
+
+#[test]
+fn removing_an_earlier_tab_preserves_the_active_tab() {
+    for operation in ["close", "move"] {
+        let fixture = Fixture::start(&format!("remove-{operation}"));
+        let earlier = fixture.json(&["new-tab", "--name", "earlier"]);
+        let later = fixture.json(&["new-tab", "--name", "later"]);
+        fixture.json(&["move-tab", "--tab-name", "earlier", "--index", "0"]);
+        let before = fixture.json(&["layout"]);
+        assert_eq!(before["active_tab_id"], before["tabs"][1]["tab_id"]);
+        if operation == "close" {
+            fixture.json(&["close-tab", "--tab-name", "earlier"]);
+        } else {
+            fixture.json(&[
+                "move-pane",
+                "--pane-id",
+                &earlier["pane_id"].to_string(),
+                "--to-tab",
+                &later["tab_id"].to_string(),
+            ]);
+        }
+        let after = fixture.json(&["layout"]);
+        assert_eq!(after["tabs"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            after["active_tab_id"], before["active_tab_id"],
+            "{operation}"
+        );
+    }
+}
+
+#[test]
+fn a_rejected_move_preserves_both_tabs_and_zoom() {
+    let fixture = Fixture::start("move-refusal");
+    let destination = fixture.json(&["new-tab", "--name", "full"]);
+    let mut anchor = destination["pane_id"].to_string();
+    // Keep splitting the focused leaf until another horizontal split cannot fit.
+    for _ in 0..8 {
+        let split = fixture.msg(&["split", "horizontal", "--pane-id", &anchor]);
+        if !split.status.success() {
+            break;
+        }
+        anchor = serde_json::from_slice::<Value>(&split.stdout).unwrap()["new_pane_id"].to_string();
+    }
+    fixture.json(&["set-flag", "zoom", "--on", "--pane-id", "1"]);
+    let before = fixture.json(&["layout"]);
+    let refused = fixture.msg(&[
+        "move-pane",
+        "--pane-id",
+        "1",
+        "--to-tab",
+        &destination["tab_id"].to_string(),
+    ]);
+    assert!(!refused.status.success());
+    let after = fixture.json(&["layout"]);
+    assert_eq!(before["layout_sequence"], after["layout_sequence"]);
+    assert_eq!(before["tabs"], after["tabs"]);
+
+    // A floating pane must also survive a rejected conversion to a tile.
+    assert!(
+        fixture
+            .msg(&["focus", "--pane-id", &anchor])
+            .status
+            .success()
+    );
+    assert!(
+        fixture
+            .msg(&["action", "new-floating-pane"])
+            .status
+            .success()
+    );
+    let before = fixture.json(&["layout"]);
+    let float = &before["tabs"][1]["focused_pane_id"];
+    assert_ne!(float.to_string(), anchor);
+    let refused = fixture.msg(&[
+        "move-pane",
+        "--pane-id",
+        &float.to_string(),
+        "--to-layer",
+        "tiled",
+    ]);
+    assert!(!refused.status.success());
+    let after = fixture.json(&["layout"]);
+    assert_eq!(before["layout_sequence"], after["layout_sequence"]);
+    assert_eq!(before["tabs"], after["tabs"]);
+}
+
+/// Subscribers must be able to tell a session that ended from a connection that broke.
+#[test]
+fn a_subscription_ends_with_its_session_and_says_so() {
+    let fixture = Fixture::start("subscription-end");
+    let mut events = Subscriber::start(&fixture, &["layout.changed"]);
+    let killed = fixture
+        .command()
+        .args(["kill-session", "--target", &fixture.name])
+        .output()
+        .unwrap();
+    assert!(killed.status.success());
+    let end = loop {
+        let record = events.next();
+        if record["type"] != "event" {
+            break record;
+        }
+    };
+    assert_eq!(
+        end,
+        serde_json::json!({"type": "end", "reason": "session_ended"})
+    );
+    assert!(events.child.wait().unwrap().success());
+}
+
+/// `msg subscribe` reports session facts, so turning plugins off must not cut it.
+#[test]
+fn a_subscription_outlives_the_plugin_system() {
+    let fixture = Fixture::start("subscription-plugins");
+    let config = fixture.directory.path().join("vvmux.toml");
+    let without_plugins = fs::read_to_string(&config).unwrap();
+    let with_plugins = without_plugins.replace("enabled = false", "enabled = true");
+    assert_ne!(with_plugins, without_plugins);
+    fs::write(&config, with_plugins).unwrap();
+    fixture.json(&["reload-config"]);
+    assert_eq!(
+        fixture.json(&["get-config"])["config"]["plugins"]["enabled"],
+        true
+    );
+
+    let events = Subscriber::start(&fixture, &["pane.renamed"]);
+    fs::write(&config, without_plugins).unwrap();
+    fixture.json(&["reload-config"]);
+    assert_eq!(
+        fixture.json(&["get-config"])["config"]["plugins"]["enabled"],
+        false
+    );
+    fixture.json(&["pane-rename", "--pane-id", "1", "--name", "after"]);
+    assert_eq!(events.wait_for("pane.renamed")["pane_name"], "after");
+}
+
+/// A session from another vvmux version cannot be used, but hiding it looks like losing it.
+#[test]
+fn list_reports_foreign_and_stalled_sessions_alongside_healthy_ones() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::start("foreign");
+    let registry = fs::read_dir(fixture.runtime.join("vvmux"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .unwrap();
+    let mut foreign: Value = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+    let mut asleep = foreign.clone();
+    asleep["name"] = "asleep".into();
+    let path = registry.with_file_name("session-asleep.json");
+    fs::write(&path, serde_json::to_vec(&asleep).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut hash = String::new();
+    for byte in &Sha256::digest(b"asleep")[..16] {
+        write!(hash, "{byte:02x}").unwrap();
+    }
+    let socket = registry.with_file_name(format!("session-{hash}.sock"));
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let version = foreign["vvmx_version"].as_u64().unwrap();
+    foreign["name"] = "older".into();
+    foreign["vvmx_version"] = (version - 1).into();
+    let path = registry.with_file_name("session-older.json");
+    fs::write(&path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Leave the connection queued without answering. Release it even if the probe hangs.
+    let (stop, wait) = std::sync::mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(8));
+        drop(listener);
+    });
+    let start = Instant::now();
+    let listed = fixture.command().args(["list", "--json"]).output().unwrap();
+    drop(stop);
+    peer.join().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(6));
+    assert!(listed.status.success());
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["client_vvmx_version"], version);
+    let sessions = listed["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 3, "{listed}");
+    let session = |name: &str| {
+        sessions
+            .iter()
+            .find(|session| session["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is not listed: {listed}"))
+    };
+    assert_eq!(session(&fixture.name)["responsive"], true);
+    assert_eq!(session("asleep")["responsive"], false);
+    let older = session("older");
+    assert_eq!(older["responsive"], false);
+    assert_eq!(older["vvmx_version"], version - 1);
+    assert!(older["error"].as_str().unwrap().contains("VVMX"), "{older}");
+
+    // The plain listing stays a list of sessions that can be attached.
+    let listed = fixture.command().arg("list").output().unwrap();
+    assert!(listed.status.success());
+    assert!(!String::from_utf8_lossy(&listed.stdout).contains("older"));
+    assert!(String::from_utf8_lossy(&listed.stderr).contains("cannot use session older"));
 }

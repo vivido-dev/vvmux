@@ -69,12 +69,15 @@ mod overlays;
 mod pane_ops;
 mod panes;
 mod persistence;
+mod placement;
 mod presentations;
 mod render;
 #[cfg(unix)]
 mod terminal_input;
 mod waiters;
 mod window_actions;
+
+use placement::Placement;
 
 pub(crate) use input::copy_action_bytes;
 
@@ -220,6 +223,11 @@ const PLUGIN_EVENT_SUBSCRIPTIONS: usize = 16;
 /// Capacity of each subscription's event channel, which also caps how many journal entries one
 /// replay sends.
 const PLUGIN_EVENT_STREAM_QUEUE: usize = 64;
+/// How long a closing session waits for subscribers to be sent their end record; one that has
+/// stopped reading must not keep the server alive.
+const SUBSCRIPTION_END_TIMEOUT: Duration = Duration::from_millis(500);
+/// How often a closing session checks whether those end records have left its queues.
+const SUBSCRIPTION_END_POLL: Duration = Duration::from_millis(5);
 /// How long an automation input waits for its PTY write to complete before reporting failure; a
 /// pane that stops reading its input must not hold the request forever.
 const PTY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -473,6 +481,11 @@ struct AutomationResponseJob {
 struct PluginEventSubscription {
     client_id: u64,
     sender: mpsc::SyncSender<PluginStreamMessage>,
+    /// Delivers `sender`'s messages; finishes once the sender is dropped and the queue is empty.
+    stream: std::thread::JoinHandle<()>,
+    writer: SharedWriter,
+    /// Whether turning plugins off ends this subscription.
+    requires_plugins: bool,
     cancel: crate::platform::ConnectionCancel,
     filter: crate::ipc::EventFilter,
     can_read_panes: bool,
@@ -481,6 +494,7 @@ struct PluginEventSubscription {
 enum PluginStreamMessage {
     Response(AutomationResponse),
     Event(PluginEventEnvelope),
+    End(crate::ipc::SubscriptionEnd),
 }
 
 #[derive(Default)]
@@ -620,6 +634,8 @@ struct AttachedClient {
     /// This client's own terminal. The layout follows `general.window_size` across all clients;
     /// a client whose terminal differs sees it clipped or padded, with its tab list at its edge.
     display: DisplayMetrics,
+    /// Where this client alone draws the tab list. `None` follows the session's view.
+    tab_view: Option<TabView>,
     vivid: bool,
     media_enabled: bool,
     shared_visuals: SharedVisualState,
@@ -1614,6 +1630,20 @@ impl Tab {
             })
     }
 
+    /// Insert a tile only if the resulting layout fits.
+    fn insert_tiled(&mut self, pane: PaneId, area: Rect) -> Result<(), AutomationError> {
+        let Some(tree) = self.tree.as_mut() else {
+            self.tree = Some(TiledNode::leaf(pane));
+            return Ok(());
+        };
+        let anchor = self
+            .last_focused_tiled
+            .filter(|id| tree.contains(*id))
+            .unwrap_or_else(|| tree.pane_ids()[0]);
+        tree.split(anchor, pane, Axis::Horizontal, area)
+            .map_err(|reason| AutomationError::new("invalid_state", reason))
+    }
+
     fn collapse_pane(&mut self, pane: PaneId) -> Result<(), &'static str> {
         let Some(tree) = self.tree.as_ref().filter(|tree| tree.contains(pane)) else {
             return Err("only tiled panes can be collapsed");
@@ -2092,8 +2122,11 @@ struct SessionActor {
     /// Click targets from the status row being composed, keyed by stable tab identity. Moved to
     /// the client the frame is for once composition finishes.
     status_tab_targets: Vec<(std::ops::Range<usize>, u64)>,
-    /// Where the tab list is drawn. Session-wide, so every client sees the same view.
+    /// Where the tab list is drawn, for every client that did not attach with a view of its own.
     tab_view: TabView,
+    /// The view whose pane area the layout uses inside `last_display`: the sizing client's, or
+    /// `Hidden` when that display is already nothing but pane area.
+    layout_view: TabView,
     /// Sidebar expansion the user chose per tab ID. A tab without an entry is expanded exactly
     /// while it is the active tab.
     sidebar_expanded: HashMap<u64, bool>,
@@ -2387,6 +2420,7 @@ pub fn start(options: SessionOptions) -> io::Result<ActorHandle> {
         search_pattern: None,
         status_tab_targets: Vec::new(),
         tab_view,
+        layout_view: tab_view,
         sidebar_expanded: HashMap::new(),
         sidebar_scroll: 0,
         sidebar_targets: Vec::new(),
@@ -2611,6 +2645,7 @@ impl SessionActor {
         if let Some(supervisor) = self.plugin_supervisor.take() {
             supervisor.shutdown();
         }
+        self.end_all_subscriptions();
         self.shutdown.store(true, Ordering::Release);
     }
 
@@ -3559,6 +3594,7 @@ fn method_needs_pane(method: &AutomationMethod) -> bool {
         | AutomationMethod::NewTab { .. }
         | AutomationMethod::RenameTab { .. }
         | AutomationMethod::ResetTabTitle { .. }
+        | AutomationMethod::MoveTab { .. }
         | AutomationMethod::CloseTab { .. }
         | AutomationMethod::SaveLayout { .. }
         | AutomationMethod::Record(_)
@@ -5139,6 +5175,17 @@ fn drain_ready_batch<T>(
         consume(item);
     }
     true
+}
+
+/// Where the item at `index` ends up when the item at `from` moves to `to`.
+fn index_after_move(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        return to;
+    }
+    // Taking the item out shifts the ones after it down; putting it back shifts the ones at and
+    // after its new place up.
+    let without = index - usize::from(index > from);
+    without + usize::from(without >= to)
 }
 
 fn normalized_display(display: DisplayMetrics, view: TabView) -> DisplayMetrics {

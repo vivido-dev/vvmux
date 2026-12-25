@@ -282,7 +282,20 @@ pub fn validate_session_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Running session servers this build can talk to, sorted by name.
+///
+/// # Errors
+///
+/// Fails when the runtime directory is unusable or cannot be read.
 pub fn list_registries() -> io::Result<Vec<SessionRegistry>> {
+    let mut sessions = session_inventory()?;
+    sessions.retain(SessionRegistry::compatible);
+    Ok(sessions)
+}
+
+/// Read the running servers in one pass, including those from other VVMX versions.
+/// Only compatible registries can be used to contact a session.
+pub(crate) fn session_inventory() -> io::Result<Vec<SessionRegistry>> {
     let root = runtime_root()?;
     let mut sessions = Vec::new();
     for entry in fs::read_dir(root)? {
@@ -292,10 +305,13 @@ pub fn list_registries() -> io::Result<Vec<SessionRegistry>> {
         if !name.starts_with("session-") || !name.ends_with(".json") {
             continue;
         }
-        let Ok(registry) = read_registry_file(&entry.path()) else {
+        let Some(registry) = read_registry_bytes(&entry.path(), false)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<SessionRegistry>(&bytes).ok())
+        else {
             continue;
         };
-        if registry_process_matches(&registry) {
+        if (registry.compatible() || registry.foreign()) && registry_process_matches(&registry) {
             sessions.push(registry);
         }
     }
@@ -350,6 +366,20 @@ fn decode_registry(bytes: &[u8]) -> io::Result<SessionRegistry> {
     })?;
     validate_registry(&registry)?;
     Ok(registry)
+}
+
+impl SessionRegistry {
+    pub(crate) fn compatible(&self) -> bool {
+        validate_registry(self).is_ok()
+    }
+
+    // Check only the fields a listing uses. The name is printed to a terminal.
+    fn foreign(&self) -> bool {
+        self.vvmx_version != Some(ipc::VERSION)
+            && self.pid != 0
+            && is_lower_hex(&self.instance_nonce, 64)
+            && validate_session_name(&self.name).is_ok()
+    }
 }
 
 /// Write `bytes` to `path` privately and atomically: into a fresh owner-only temporary, flushed to
@@ -886,6 +916,27 @@ mod tests {
         registry = test_registry();
         registry.endpoint_id = Some("A".repeat(64));
         assert!(validate_registry(&registry).is_err());
+    }
+
+    #[test]
+    fn only_another_versions_registry_is_foreign() {
+        let current = test_registry();
+        assert!(!current.foreign());
+
+        for version in [Some(ipc::VERSION - 1), Some(ipc::VERSION + 1), None] {
+            let mut foreign = current.clone();
+            foreign.vvmx_version = version;
+            assert!(foreign.foreign());
+        }
+
+        // Damage is not a version difference, and a name is printed to a terminal.
+        let mut damaged = current.clone();
+        damaged.endpoint_id = None;
+        assert!(!damaged.foreign());
+        let mut hostile = current;
+        hostile.vvmx_version = Some(ipc::VERSION - 1);
+        hostile.name = "\u{1b}[2J".into();
+        assert!(!hostile.foreign());
     }
 
     #[test]

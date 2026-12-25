@@ -1003,7 +1003,7 @@ async fn handle_socket_message(
                 },
                 ClientControl::KillSession { request_id, name } => {
                     match tunnel.filter(|ctx| ctx.allow_kill) {
-                        Some(_) => match crate::client::kill(&name) {
+                        Some(_) => match crate::client::kill(&name, None) {
                             Ok(()) => {
                                 send_control(writer, &ServerControl::Killed { request_id, name })?;
                             }
@@ -1143,7 +1143,8 @@ fn handle_session_message(
         | ServerMessage::PluginKeymap { .. }
         | ServerMessage::Notify { .. }
         | ServerMessage::Pong
-        | ServerMessage::PluginEvent { .. } => {}
+        | ServerMessage::PluginEvent { .. }
+        | ServerMessage::SubscriptionEnded { .. } => {}
         // Dropped rather than forwarded: VVWS has no notification record, and a browser tab is not
         // the terminal these escapes are meant for. Browser attach gets no desktop notification.
         ServerMessage::Detached { reason } => {

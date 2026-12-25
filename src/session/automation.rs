@@ -260,6 +260,12 @@ impl SessionActor {
                     Err(error) => self.reply_automation_error(target, error),
                 }
             }
+            AutomationMethod::MoveTab { ref tab, index } => {
+                match self.automation_move_tab(tab, index) {
+                    Ok(result) => self.reply_automation(target, result),
+                    Err(error) => self.reply_automation_error(target, error),
+                }
+            }
             AutomationMethod::CloseTab { ref tab } => match self.automation_close_tab(tab) {
                 Ok(result) => self.reply_automation(target, result),
                 Err(error) => self.reply_automation_error(target, error),
@@ -481,6 +487,10 @@ impl SessionActor {
                     .as_ref()
                     .and_then(|alias| self.pane_with_agent_alias(alias))
                     .filter(|holder| *holder != pane_id);
+                let previous = self
+                    .panes
+                    .get(&pane_id)
+                    .and_then(|pane| pane.agent.alias().cloned());
                 let result = if launch_pending {
                     Err(AutomationError::new(
                         "agent_launch_pending",
@@ -508,6 +518,16 @@ impl SessionActor {
                             // change. It is deliberately not a lifecycle change: see the `alias`
                             // field on `AgentRuntime`.
                             self.note_agent_display_change();
+                            self.publish_plugin_event(
+                                "agent.renamed",
+                                serde_json::json!({
+                                    "pane_id": pane_id,
+                                    "alias": self.panes[&pane_id].agent.alias(),
+                                    "previous_alias": previous,
+                                }),
+                                Some(pane_id),
+                                None,
+                            );
                         }
                         let pane = &self.panes[&pane_id];
                         self.reply_automation(
@@ -1109,12 +1129,7 @@ impl SessionActor {
                     );
                     return;
                 };
-                self.tabs[tab_index].sync_input = enabled;
-                self.session_sequence = self.session_sequence.wrapping_add(1);
-                if tab_index == self.active_tab {
-                    self.force_full = true;
-                    self.schedule_render();
-                }
+                self.set_sync_input(tab_index, enabled);
                 self.reply_automation(
                     target,
                     serde_json::json!({
@@ -1629,7 +1644,8 @@ impl SessionActor {
         let writer = Arc::clone(&target.writer);
         let cancel = target.cancel.clone();
         let stream_subscription_id = subscription_id.clone();
-        if std::thread::Builder::new()
+        let stream_writer = Arc::clone(&writer);
+        let Ok(stream) = std::thread::Builder::new()
             .name("vvmux-plugin-event-stream".into())
             .spawn(move || {
                 while let Ok(message) = receiver.recv() {
@@ -1641,27 +1657,31 @@ impl SessionActor {
                             subscription_id: stream_subscription_id.clone(),
                             envelope: Box::new(envelope),
                         },
+                        PluginStreamMessage::End(reason) => ServerMessage::SubscriptionEnded {
+                            subscription_id: stream_subscription_id.clone(),
+                            reason,
+                        },
                     };
-                    if crate::ipc::send(&writer, &message).is_err() {
+                    if crate::ipc::send(&stream_writer, &message).is_err() {
                         cancel.cancel();
                         break;
                     }
                 }
             })
-            .is_err()
-        {
+        else {
             self.reply_automation_error(
                 target,
                 AutomationError::new("runtime_unavailable", "could not start event stream"),
             );
             return;
-        }
+        };
         self.finish_automation_request(target.client_id, target.request_id);
         let response = AutomationResponse::success(
             target.request_id,
             serde_json::json!({
                 "subscription_id": subscription_id,
                 "after_sequence": after_sequence,
+                "session_instance": self.session_instance,
                 "latest_sequence": self.plugin_event_sequence,
             }),
         );
@@ -1698,11 +1718,66 @@ impl SessionActor {
             PluginEventSubscription {
                 client_id: target.client_id,
                 sender,
+                stream,
+                writer,
+                requires_plugins: require_plugins,
                 cancel: target.cancel,
                 filter,
                 can_read_panes,
             },
         );
+    }
+
+    /// End the subscriptions `select` picks, telling each subscriber why.
+    ///
+    /// Queued events are still delivered first. A subscriber whose queue is already full is cut
+    /// off instead, as it would be for an ordinary event.
+    pub(super) fn end_subscriptions(
+        &mut self,
+        reason: crate::ipc::SubscriptionEnd,
+        select: impl Fn(&PluginEventSubscription) -> bool,
+    ) -> Vec<PluginEventSubscription> {
+        let ended = self
+            .plugin_event_subscriptions
+            .extract_if(|_, subscription| select(subscription))
+            .map(|(_, subscription)| subscription)
+            .collect::<Vec<_>>();
+        for subscription in &ended {
+            if subscription
+                .sender
+                .try_send(PluginStreamMessage::End(reason))
+                .is_err()
+            {
+                subscription.cancel.cancel();
+            }
+        }
+        ended
+    }
+
+    /// End every subscription because the session is over, and wait for the records to be sent.
+    ///
+    /// The process exits soon after the actor does, which would otherwise discard the reason along
+    /// with the queues holding it.
+    pub(super) fn end_all_subscriptions(&mut self) {
+        self.flush_plugin_state_events();
+        let deadline = Instant::now() + SUBSCRIPTION_END_TIMEOUT;
+        let streams = self
+            .end_subscriptions(crate::ipc::SubscriptionEnd::SessionEnded, |_| true)
+            .into_iter()
+            // Dropping each sender is what lets its stream thread finish.
+            .map(|subscription| (subscription.stream, subscription.writer))
+            .collect::<Vec<_>>();
+        while Instant::now() < deadline
+            && streams.iter().any(|(stream, writer)| {
+                !stream.is_finished()
+                    || !writer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_drained()
+            })
+        {
+            std::thread::sleep(SUBSCRIPTION_END_POLL);
+        }
     }
 
     pub(super) fn queue_plugin_state_event(

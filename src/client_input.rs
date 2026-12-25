@@ -811,6 +811,8 @@ impl PrefixParser {
             b'c' => output.push(ParsedInput::Action(Action::NewTab)),
             b'n' => output.push(ParsedInput::Action(Action::NextTab)),
             b'p' => output.push(ParsedInput::Action(Action::PreviousTab)),
+            b'<' => output.push(ParsedInput::Action(Action::MoveTabPrevious)),
+            b'>' => output.push(ParsedInput::Action(Action::MoveTabNext)),
             b'h' => output.push(ParsedInput::Action(Action::Focus(Direction::Left))),
             b'j' => output.push(ParsedInput::Action(Action::Focus(Direction::Down))),
             b'k' => output.push(ParsedInput::Action(Action::Focus(Direction::Up))),
@@ -863,6 +865,8 @@ fn is_core_chord(byte: u8) -> bool {
             | b'c'
             | b'n'
             | b'p'
+            | b'<'
+            | b'>'
             | b'h'
             | b'j'
             | b'k'
@@ -907,6 +911,8 @@ pub(crate) fn parse_configured_action(action: &str) -> Option<Action> {
         "new-tab" => Some(Action::NewTab),
         "next-tab" => Some(Action::NextTab),
         "previous-tab" => Some(Action::PreviousTab),
+        "move-tab-previous" => Some(Action::MoveTabPrevious),
+        "move-tab-next" => Some(Action::MoveTabNext),
         "tab-navigator" => Some(Action::ToggleTabNavigator),
         "pane-summary" => Some(Action::ShowPaneSummary),
         "rename-tab" => Some(Action::BeginRenameTab),

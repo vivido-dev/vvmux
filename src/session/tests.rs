@@ -31,6 +31,25 @@ fn metrics() -> DisplayMetrics {
 }
 
 #[test]
+fn moving_an_item_keeps_track_of_every_other_one() {
+    let before = ["a", "b", "c", "d"];
+    for from in 0..before.len() {
+        for to in 0..before.len() {
+            let mut after = before.to_vec();
+            let moved = after.remove(from);
+            after.insert(to, moved);
+            for (index, item) in before.iter().enumerate() {
+                assert_eq!(
+                    after[index_after_move(index, from, to)],
+                    *item,
+                    "{index} after moving {from} to {to}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn an_overlay_window_is_placed_at_its_pane_origin_in_the_outer_terminal() {
     // A pane starting at cell (10, 4) with 8x16 cells begins at pixel (80, 64), so a window
     // the producer put at pane-local (12, 20) belongs at (92, 84) on the outer terminal.

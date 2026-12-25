@@ -88,11 +88,11 @@ session is `TERM=xterm-256color`.
 ```text
 vvmux                              attach/create `default`
 vvmux new [-s NAME] [-d]           create a session
-vvmux attach [-d] [-r] [--media|--no-media] [-t NAME] [--pane-id ID|--alias NAME]
+vvmux attach [-d] [-r] [--media|--no-media] [-t NAME] [--expect-instance ID] [--tab-view VIEW|--pane-id ID|--alias NAME]
 vvmux list [--json]                list live owner sessions
 vvmux doctor -t NAME --json        check registry, IPC, bridge, and queue health
 vvmux debug-bundle -t NAME ...     write an atomic diagnostic ZIP
-vvmux kill-session -t NAME         terminate a session and its process groups
+vvmux kill-session -t NAME [--expect-instance ID]  terminate a session and its process groups
 vvmux msg [-t NAME] COMMAND        automate or inspect one pane directly
 vvmux plugin COMMAND               install, inspect, and invoke typed plugins
 vvmux api schema --json            emit the automation JSON Schema
@@ -113,6 +113,12 @@ first. With no `-t`, `vvmux attach -d` replaces the clients of the `default` ses
 one view: a direct pane attachment (below) cannot join a session that is attached as a whole, or the
 reverse, without `-d`. A session admits at most 16 clients.
 
+If a session name may have been reused, pass the `session_instance` from `msg layout` to
+`attach --expect-instance ID` or `kill-session --expect-instance ID`. Both verify the server on
+the same connection before acting. A mismatch returns `session_instance_changed` and leaves the
+replacement and its clients alone. The registry's `instance_nonce` and the numeric sequence for
+`msg --expect-session` serve different purposes.
+
 **Images and rasters are shared; playback reaches one client.** Every Vivid-capable client receives
 non-timed encoded images and the latest raster canvas, including read-only viewers. Late viewers
 receive the retained state; slow viewers catch up from a complete canvas without holding back
@@ -127,7 +133,9 @@ Panes have one size, because each has one PTY. `general.window_size` chooses who
 are laid out for: `latest` (the default: the client that last attached, resized, or typed),
 `smallest`, or `largest`. Read-only clients do not count while anyone else is attached. A client
 whose terminal differs sees the layout clipped or padded from its top-left corner, with its own tab
-list at its own edge; canonical cell pixels follow the presenter, or the latest sizing client
+list at its own edge. `attach --tab-view VIEW` puts that tab list somewhere else, or nowhere, for
+one client; `smallest` and `largest` then compare the room each client has left for panes. Canonical
+cell pixels follow the presenter, or the latest sizing client
 while the role is vacant. Each Vivid bridge maps the shared layout to its own display. A menu
 or prompt belongs to the client that opened it: only that client sees and drives it, and another
 client's keys go straight to the focused pane meanwhile.
@@ -395,6 +403,7 @@ pane-rename [--pane-id ID] (--name NAME | --clear)
 activate-pane [--pane-id ID]
 new-tab [--name NAME]
 rename-tab --name NAME [--tab-id ID|--tab-name NAME]
+move-tab --index N [--tab-id ID|--tab-name NAME]
 reset-tab-title [--tab-id ID|--tab-name NAME]
 close-tab [--tab-id ID|--tab-name NAME]
 select-tab [--tab-id ID|--tab-name NAME] [--wait outer|rendered] [--timeout DURATION]
@@ -445,7 +454,7 @@ wait output PATTERN [--regex|--base64] [--after-offset N] [--timeout DURATION] [
 wait screen-change [--after-screen SEQ] [--timeout DURATION] [--pane-id ID]
 wait screen-stable [--quiet DURATION] [--after-screen SEQ] [--timeout DURATION] [--pane-id ID]
 wait rendered --after-session SEQ [--timeout DURATION]
-subscribe [--after SEQ] [--name EVENT]... [--pane-id ID]
+subscribe [--ready] [--after SEQ] [--name EVENT]... [--pane-id ID]
 wait agent-state --until idle|working|blocked|done[,...] [--timeout DURATION] [--pane-id ID]
 wait exit [--timeout DURATION] [--pane-id ID]
 wait media [--after-virtual REV] [--after-outer REV] [--timeout DURATION] [--pane-id ID]
@@ -493,7 +502,10 @@ vvmux msg get-text --pane-id 2 --source detection | jq -r .text
 ```
 
 For automation discovery and support collection use `vvmux list --json`, `vvmux doctor --target
-NAME --json`, and `vvmux debug-bundle --target NAME --output FILE`. Bundles are atomic and
+NAME --json`, and `vvmux debug-bundle --target NAME --output FILE`. The listing also names running
+sessions this client cannot use, such as one started by another vvmux version, with
+`"responsive": false` and the reason in `error`; `client_vvmx_version` is the version this client
+speaks. Bundles are atomic and
 metadata-only unless pane grid/text or bounded logs are explicitly requested.
 
 `run` opens a pane for one command. The command is handed to the configured shell with `-c`, so
@@ -654,11 +666,23 @@ vvmux msg subscribe --name agent.status_changed | while read -r event; do
 done
 ```
 
-`--name` (repeatable, up to 16) and `--pane-id` narrow the stream; `--after SEQ` replays retained
+With `--ready`, the first line confirms the subscription even when the session is idle.
+It looks like `{"type":"ready","session_instance":"…","latest_sequence":42}`. A GUI can now
+read `msg layout`, compare the instance IDs and process events buffered during the read. With
+`--after`, replay follows this line. Keep the last processed sequence as the resume cursor
+until replay catches up. Start fresh if the instance changes.
+
+`--name` (repeatable, up to 32) and `--pane-id` narrow the stream; `--after SEQ` replays retained
 events first. Each record is an `event` with a monotonic `sequence`, or a `gap` naming a range that
-was dropped. **A gap is never filtered out**, so a narrowed stream still tells you when it missed
+was dropped. When the session ends, the last record is `{"type":"end","reason":"session_ended"}` and
+the command exits 0; a stream that stops without one was cut off, and the command exits 1. **A gap is never filtered out**, so a narrowed stream still tells you when it missed
 something; filtered streams also show jumps in `sequence`, which is the filter working rather than
 loss. A subscriber that stops reading is disconnected rather than allowed to stall the session.
+
+`tab.renamed`, `pane.renamed`, and `agent.renamed` carry the ID, the new name, and the previous one,
+whether the change came from a key, `vvmux msg`, or a plugin. Refresh `msg layout` on
+`layout.changed` to pick up tab order, focus, zoom, pinning, synchronized input and splits.
+Multiple changes can arrive together, so do not count events to infer `layout_sequence`.
 
 `agent.status_changed` carries `pane_id`, `status`, `previous_status`, `state`, and the agent's
 `kind`/`label`/`provider`/`source`, plus a blocked `message`. A `null` status means the agent left
@@ -947,12 +971,12 @@ What the engine guarantees:
 
 ## Startup layouts
 
-A session created without `--layout` starts from `~/.config/vvmux/startup.toml` when that file
-exists, so `vvmux` alone comes up in the layout you saved. The full order is `--layout NAME`, then
-`startup.toml`, then `[general].default_layout`, then the usual one-shell tab.
+A session starts with the first usable choice in this order. An explicit `--layout NAME` takes
+priority, followed by a saved session snapshot when restoration is enabled, then
+`~/.config/vvmux/startup.toml`, then `[general].default_layout`, then the usual one-shell tab.
 
 `vvmux new --layout NAME` loads `~/.config/vvmux/layouts/NAME.toml`; an existing path can be
-passed instead. `[general].default_layout` supplies the name or path when `--layout` is omitted.
+passed instead. `[general].default_layout` accepts the same name or path.
 An explicitly requested missing or invalid layout fails before the daemon forks. The two implicit
 sources never do: a missing default layout, or a `startup.toml` that fails to parse, prints a
 warning and falls through to the next candidate.
@@ -1148,6 +1172,7 @@ The prefix is `Ctrl-b`.
 | `Ctrl-b Ctrl-Arrow` | Resize by one cell |
 | `Ctrl-b c`, `n`, `p` | Create/cycle tabs |
 | `Ctrl-b 1`–`9` | Select tabs 1–9 |
+| `Ctrl-b <` / `Ctrl-b >` | Move the active tab one place left/right, wrapping around |
 | `Ctrl-b w` | Open or close the tab navigator |
 | `Ctrl-b i` | Briefly show total, tiled and floating pane counts across all tabs, the tab count and the focused pane ID |
 | `Ctrl-b ,` | Rename the active tab |
@@ -1176,7 +1201,8 @@ custom name when submitted empty.
 
 The tab list has five views, set at startup by `general.tab_view` (`"bottom"`, `"top"`, `"left"`,
 `"right"`, or `"hidden"`) and cycled by `Ctrl-b T` (`cycle-tab-view`). The view belongs to the
-session, so every attached client sees the same one. The bottom and top views are the one-row
+session, so attached clients share it, except a client attached with `--tab-view VIEW`: that one
+keeps a view of its own, and `Ctrl-b T` in it cycles nothing else. The bottom and top views are the one-row
 numbered bar. The left and right views are a sidebar of up to 24 columns, never more than a third
 of the host, that lists each tab by number and name as a rootless tree: a tab with more than one
 pane has a `+` marker, and clicking it lists the tab's tiled and floating panes by name, falling
@@ -1288,7 +1314,7 @@ Set `typed_input = true` under `[general]` to enable the native foreground route
 session with a matching `vvssh` helper on `PATH`. Launch the mux directly in an opted-in Vivido
 PTY, and use `vvmux msg -t SESSION run 'exec vrowser --typed-input URL'` to open a participating
 command pane. A single writable attachment can use the route. Ordinary shell panes continue to
-receive legacy input. Start VVMX 30 clients and servers together.
+receive legacy input. Start VVMX 31 clients and servers together.
 
 ## Configuration reload
 

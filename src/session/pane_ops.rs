@@ -1019,14 +1019,16 @@ impl SessionActor {
     /// client is attached or its cell metrics are unknown, because a rectangle computed from a
     /// guessed cell size would be confidently wrong.
     pub(super) fn pane_outer_crop_json(&self, pane_id: PaneId) -> serde_json::Value {
-        let Some(outer) = self
+        let Some((client, outer)) = self
             .outer_identity_client()
-            .and_then(|client| client.outer.as_ref())
+            .and_then(|client| Some((client, client.outer.as_ref()?)))
         else {
             return serde_json::Value::Null;
         };
-        let (Ok(content), true) = (
-            self.pane_content_rect(pane_id),
+        let (Some(content), true) = (
+            self.pane_content_rect(pane_id)
+                .ok()
+                .and_then(|content| self.placement(client).rect_on_terminal(content)),
             outer.cell_width > 0 && outer.cell_height > 0,
         ) else {
             return serde_json::Value::Null;
@@ -1465,10 +1467,6 @@ impl SessionActor {
             .iter()
             .position(|tab| tab.contains(pane_id))
             .ok_or_else(|| AutomationError::new("pane_not_found", "pane has no owning tab"))?;
-        if self.tabs[from_index].zoomed == Some(pane_id) {
-            self.tabs[from_index].zoomed = None;
-        }
-
         if let Some(direction) = swap {
             let projections = navigation_projections(&self.tabs[from_index], area);
             let other = directional_focus(&projections, pane_id, direction).ok_or_else(|| {
@@ -1486,6 +1484,8 @@ impl SessionActor {
                     "both panes must be tiled to swap places",
                 ));
             }
+            let tab = &mut self.tabs[from_index];
+            tab.zoomed = tab.zoomed.filter(|id| *id != pane_id);
             self.relayout();
             return Ok(self.moved_pane_json(pane_id, "swap"));
         }
@@ -1494,135 +1494,49 @@ impl SessionActor {
             let floating = self.tabs[from_index].floating.contains(pane_id);
             match (layer, floating) {
                 (crate::ipc::PaneLayerRequest::Floating, false) => {
-                    let remaining = self.tabs[from_index]
-                        .tree
-                        .take()
-                        .and_then(|tree| tree.close(pane_id));
-                    if remaining.is_none() {
-                        // Nothing would be left behind it, and a tab whose only pane floats over
-                        // an empty tiled area is a shape the layout engine does not describe.
-                        self.tabs[from_index].tree = Some(TiledNode::leaf(pane_id));
+                    let origin = self.default_float_origin();
+                    let tab = &mut self.tabs[from_index];
+                    if !matches!(tab.tree, Some(TiledNode::Split { .. })) {
                         return Err(AutomationError::new(
                             "invalid_state",
                             "the tab's only tiled pane cannot be made floating",
                         ));
                     }
-                    self.tabs[from_index].tree = remaining;
-                    let origin = self.default_float_origin();
-                    self.tabs[from_index].floating.insert(pane_id, area, origin);
+                    tab.tree = tab.tree.take().and_then(|tree| tree.close(pane_id));
+                    tab.collapsed.retain(|id| *id != pane_id);
+                    tab.last_focused_tiled = tab.last_focused_tiled.filter(|id| *id != pane_id);
+                    tab.floating.insert(pane_id, area, origin);
                 }
                 (crate::ipc::PaneLayerRequest::Tiled, true) => {
-                    self.tabs[from_index].floating.remove(pane_id);
-                    let tree = match self.tabs[from_index].tree.take() {
-                        Some(mut tree) => {
-                            let anchor = self.tabs[from_index]
-                                .last_focused_tiled
-                                .filter(|anchor| tree.contains(*anchor))
-                                .or_else(|| tree.pane_ids().into_iter().next());
-                            match anchor {
-                                Some(anchor) => {
-                                    tree.split(anchor, pane_id, Axis::Horizontal, area)
-                                        .map_err(|_out_of_range| {
-                                            AutomationError::new(
-                                                "invalid_state",
-                                                "no room to tile this pane",
-                                            )
-                                        })?;
-                                    tree
-                                }
-                                None => TiledNode::leaf(pane_id),
-                            }
-                        }
-                        None => TiledNode::leaf(pane_id),
-                    };
-                    self.tabs[from_index].tree = Some(tree);
+                    let tab = &mut self.tabs[from_index];
+                    tab.insert_tiled(pane_id, area)?;
+                    tab.floating.remove(pane_id);
+                    if tab.focused == pane_id {
+                        tab.last_focused_tiled = Some(pane_id);
+                    }
                 }
-                // Already where it was asked to be. Idempotent on purpose: a retried move is not
-                // an error, and reporting one would make every retry loop handle a false failure.
-                _ => {}
+                _ => return Ok(self.moved_pane_json(pane_id, "layer")),
             }
+            let tab = &mut self.tabs[from_index];
+            tab.zoomed = tab.zoomed.filter(|id| *id != pane_id);
             self.relayout();
             return Ok(self.moved_pane_json(pane_id, "layer"));
         }
 
         let to_index = self.resolve_tab(to_tab.expect("checked above"))?;
-        if to_index == from_index {
-            return Ok(self.moved_pane_json(pane_id, "tab"));
-        }
-        let floating = self.tabs[from_index].floating.contains(pane_id);
-        if floating {
-            self.tabs[from_index].floating.remove(pane_id);
-        } else {
-            let remaining = self.tabs[from_index]
-                .tree
-                .take()
-                .and_then(|tree| tree.close(pane_id));
-            self.tabs[from_index].tree = remaining;
-        }
-        if self.tabs[from_index].is_empty() {
-            // The source tab is gone. Removing it shifts every later index, including the
-            // destination, so both are re-resolved from the tab ID rather than reused.
-            let to_id = self.tabs[to_index].id;
-            self.tabs.remove(from_index);
-            if self.active_tab >= self.tabs.len() {
-                self.active_tab = self.tabs.len().saturating_sub(1);
+        if to_index != from_index {
+            // The destination split can fail. Commit it before removing the source slot,
+            // while both indices are still valid and the actor owns the entire change.
+            if self.tabs[from_index].floating.contains(pane_id) {
+                let origin = self.default_float_origin();
+                self.tabs[to_index].floating.insert(pane_id, area, origin);
+            } else {
+                self.tabs[to_index].insert_tiled(pane_id, area)?;
             }
-            let to_index = self
-                .tabs
-                .iter()
-                .position(|tab| tab.id == to_id)
-                .expect("the destination tab is not the one that was removed");
-            self.attach_pane_to_tab(to_index, pane_id, floating, area)?;
-        } else {
-            if let Some(tab) = self.tabs.get_mut(from_index)
-                && !tab.contains(tab.focused)
-                && let Some(next) = tab.fallback_focus()
-            {
-                tab.set_focus(next);
-            }
-            self.attach_pane_to_tab(to_index, pane_id, floating, area)?;
+            self.remove_pane_slot(from_index, pane_id);
+            self.relayout();
         }
-        self.relayout();
         Ok(self.moved_pane_json(pane_id, "tab"))
-    }
-
-    /// Put a pane into a tab it did not previously belong to, on the requested layer.
-    pub(super) fn attach_pane_to_tab(
-        &mut self,
-        tab_index: usize,
-        pane_id: PaneId,
-        floating: bool,
-        area: Rect,
-    ) -> Result<(), AutomationError> {
-        if floating {
-            let origin = self.default_float_origin();
-            self.tabs[tab_index].floating.insert(pane_id, area, origin);
-            return Ok(());
-        }
-        let tree = match self.tabs[tab_index].tree.take() {
-            Some(mut tree) => {
-                let anchor = self.tabs[tab_index]
-                    .last_focused_tiled
-                    .filter(|anchor| tree.contains(*anchor))
-                    .or_else(|| tree.pane_ids().into_iter().next());
-                match anchor {
-                    Some(anchor) => {
-                        tree.split(anchor, pane_id, Axis::Horizontal, area)
-                            .map_err(|_out_of_range| {
-                                AutomationError::new(
-                                    "invalid_state",
-                                    "no room in the destination tab",
-                                )
-                            })?;
-                        tree
-                    }
-                    None => TiledNode::leaf(pane_id),
-                }
-            }
-            None => TiledNode::leaf(pane_id),
-        };
-        self.tabs[tab_index].tree = Some(tree);
-        Ok(())
     }
 
     pub(super) fn moved_pane_json(&mut self, pane_id: PaneId, kind: &str) -> serde_json::Value {
@@ -1721,11 +1635,7 @@ impl SessionActor {
                 self.force_full = true;
                 self.relayout();
             }
-            PaneFlag::SyncInput => {
-                self.tabs[tab_index].sync_input = enabled;
-                self.mark_snapshot_dirty();
-                self.schedule_render();
-            }
+            PaneFlag::SyncInput => self.set_sync_input(tab_index, enabled),
         }
         Ok(serde_json::json!({
             "pane_id": pane_id,
@@ -1737,6 +1647,20 @@ impl SessionActor {
             "changed": previous != self.pane_flag(tab_index, pane_id, flag),
             "layout_sequence": self.layout_revision,
         }))
+    }
+
+    /// Turn synchronized input on or off for one tab.
+    ///
+    /// Counts as a layout change because `layout` reports it, and because it decides which panes
+    /// a keystroke reaches.
+    pub(super) fn set_sync_input(&mut self, tab_index: usize, enabled: bool) {
+        let tab = &mut self.tabs[tab_index];
+        if tab.sync_input == enabled {
+            return;
+        }
+        tab.sync_input = enabled;
+        self.force_full = true;
+        self.projection_changed();
     }
 
     pub(super) fn pane_flag(
@@ -1962,14 +1886,21 @@ impl SessionActor {
             .get_mut(&pane_id)
             .ok_or_else(|| AutomationError::new("pane_not_found", "pane no longer exists"))?;
         let previous = std::mem::replace(&mut pane.name, name.clone());
-        // A name lives in the snapshot, so the session that comes back after a restart is only
-        // correct if the rename is written down.
-        self.mark_snapshot_dirty();
-        Ok(serde_json::json!({
+        let result = serde_json::json!({
             "pane_id": pane_id,
             "pane_name": name.as_ref().map(ToString::to_string),
             "previous_pane_name": previous.as_ref().map(ToString::to_string),
-        }))
+        });
+        if previous != name {
+            self.session_sequence = self.session_sequence.wrapping_add(1);
+            // A name lives in the snapshot, so the session that comes back after a restart is
+            // only correct if the rename is written down.
+            self.mark_snapshot_dirty();
+            self.publish_plugin_event("pane.renamed", result.clone(), Some(pane_id), None);
+            // The tab sidebar labels a pane by its name.
+            self.schedule_render();
+        }
+        Ok(result)
     }
 
     /// Make a pane visible without moving focus.
@@ -2076,13 +2007,64 @@ impl SessionActor {
     ) -> Result<serde_json::Value, AutomationError> {
         let name = name.map(validated_tab_name).transpose()?;
         let index = self.resolve_tab(selector)?;
-        let previous = std::mem::replace(&mut self.tabs[index].name, name.clone());
-        self.mark_snapshot_dirty();
-        self.schedule_render();
+        let previous = self.set_tab_name(index, name.clone());
         Ok(serde_json::json!({
             "tab_id": self.tabs[index].id,
             "tab_name": name,
             "previous_tab_name": previous,
+        }))
+    }
+
+    /// Replace a tab's name, tell subscribers, and return the previous name.
+    ///
+    /// Both the `rename-tab` request and the status-row prompt end here, so neither can change a
+    /// name silently. Setting the name a tab already has changes nothing and sends nothing.
+    pub(super) fn set_tab_name(&mut self, index: usize, name: Option<String>) -> Option<String> {
+        let tab = &mut self.tabs[index];
+        let tab_id = tab.id;
+        let previous = std::mem::replace(&mut tab.name, name.clone());
+        if previous != name {
+            self.session_sequence = self.session_sequence.wrapping_add(1);
+            self.mark_snapshot_dirty();
+            self.publish_plugin_event(
+                "tab.renamed",
+                serde_json::json!({
+                    "tab_id": tab_id,
+                    "tab_name": name,
+                    "previous_tab_name": previous,
+                }),
+                None,
+                None,
+            );
+            self.schedule_render();
+        }
+        previous
+    }
+
+    /// Move a tab to another place in the tab order.
+    pub(super) fn automation_move_tab(
+        &mut self,
+        selector: &TabSelector,
+        index: usize,
+    ) -> Result<serde_json::Value, AutomationError> {
+        let from = self.resolve_tab(selector)?;
+        let tab_id = self.tabs[from].id;
+        // Refused rather than clamped: an index past the end means the caller's list is stale.
+        if index >= self.tabs.len() {
+            return Err(AutomationError::new(
+                "invalid_params",
+                format!(
+                    "tab index {index} is out of range; the session has {} tabs",
+                    self.tabs.len()
+                ),
+            ));
+        }
+        self.move_tab(from, index);
+        Ok(serde_json::json!({
+            "tab_id": tab_id,
+            "display_index": index,
+            "previous_display_index": from,
+            "layout_sequence": self.layout_revision,
         }))
     }
 
@@ -2164,6 +2146,7 @@ impl SessionActor {
                     "remote": client.outer.as_ref().is_some_and(|outer| outer.remote),
                     "columns": client.display.columns,
                     "rows": client.display.rows,
+                    "tab_view": self.client_tab_view(client.tab_view),
                     "acknowledged_frame": client.acknowledged_frame,
                     "rendered_session_sequence": client.rendered_session_sequence,
                     "pending_frame_acknowledgements": client.frame_sequences.len(),

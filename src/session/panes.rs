@@ -769,17 +769,35 @@ impl SessionActor {
         let Some(tab_index) = self.tabs.iter().position(|tab| tab.contains(pane_id)) else {
             return;
         };
+        self.remove_pane_slot(tab_index, pane_id);
+        self.force_full = true;
+        self.relayout();
+        self.publish_plugin_event(
+            "pane.closed",
+            serde_json::json!({"pane_id": pane_id, "tab_id": tab_id}),
+            Some(pane_id),
+            None,
+        );
+    }
+
+    /// Remove a closed or relocated pane from its former tab.
+    pub(super) fn remove_pane_slot(&mut self, tab_index: usize, pane_id: PaneId) {
         let tab = &mut self.tabs[tab_index];
         if !tab.floating.remove(pane_id)
             && let Some(tree) = tab.tree.take()
         {
             tab.tree = tree.close(pane_id);
         }
+        tab.collapsed.retain(|id| *id != pane_id);
         tab.zoomed = tab.zoomed.filter(|pane| *pane != pane_id);
         tab.last_focused_tiled = tab.last_focused_tiled.filter(|pane| *pane != pane_id);
         if tab.is_empty() {
             // A tab lives while either class has panes; it closes with its last pane.
+            self.sidebar_expanded.remove(&tab.id);
             self.tabs.remove(tab_index);
+            if tab_index < self.active_tab {
+                self.active_tab -= 1;
+            }
         } else if tab.focused == pane_id
             && let Some(next) = tab.fallback_focus()
         {
@@ -797,14 +815,6 @@ impl SessionActor {
                 .iter()
                 .any(|tab| tab.id == confirmation.tab_id && tab.contains(confirmation.pane_id))
         });
-        self.force_full = true;
-        self.relayout();
-        self.publish_plugin_event(
-            "pane.closed",
-            serde_json::json!({"pane_id": pane_id, "tab_id": tab_id}),
-            Some(pane_id),
-            None,
-        );
     }
 
     /// End a pane's process and everything scoped to it, leaving its tab slot to the caller:
@@ -1051,9 +1061,11 @@ impl SessionActor {
                 pane.terminal.clear_agent_osc();
             }
         }
-        for (_, subscription) in self.plugin_event_subscriptions.drain() {
-            subscription.cancel.cancel();
-        }
+        // `msg subscribe` streams pane and layout events, which plugins have no part in.
+        self.end_subscriptions(
+            crate::ipc::SubscriptionEnd::PluginsDisabled,
+            |subscription| subscription.requires_plugins,
+        );
         self.plugin_registration_generation = 0;
         self.plugin_keybindings.clear();
         self.plugin_link_handlers.clear();
@@ -1213,12 +1225,7 @@ impl SessionActor {
         self.layout_revision = self.layout_revision.wrapping_add(1);
         self.session_sequence = self.session_sequence.wrapping_add(1);
         self.resize_all();
-        self.queue_plugin_state_event(
-            "layout.changed",
-            "layout".into(),
-            serde_json::json!({"layout_revision": self.layout_revision}),
-            None,
-        );
+        self.queue_layout_changed();
         if self.recorder.is_some() {
             let layout_sequence = self.layout_revision;
             let layout = self.automation_layout(None);
@@ -1230,10 +1237,30 @@ impl SessionActor {
         self.schedule_render();
     }
 
-    /// Visibility, z-order, pin, and focus changes must refresh the media projection even when
-    /// no rectangle changed: occlusion and quota priority depend on them. No PTY resizing is
-    /// needed on this path.
+    /// Announce a new layout revision, coalesced to one event per render tick.
+    fn queue_layout_changed(&mut self) {
+        self.queue_plugin_state_event(
+            "layout.changed",
+            "layout".into(),
+            serde_json::json!({"layout_revision": self.layout_revision}),
+            None,
+        );
+    }
+
+    /// Record a layout change that moved no rectangle: z-order, pin, focus, or synchronized input.
+    ///
+    /// The media projection must still be refreshed, because occlusion and quota priority depend
+    /// on these. No PTY resizing is needed on this path.
     pub(super) fn projection_changed(&mut self) {
+        self.pane_view_changed();
+        self.queue_layout_changed();
+    }
+
+    /// Refresh the media projection after a pane scrolled through its own history.
+    ///
+    /// Unlike [`Self::projection_changed`] this sends no event: `layout` reports no scroll
+    /// position, and a wheel would otherwise make every subscriber re-read an unchanged layout.
+    pub(super) fn pane_view_changed(&mut self) {
         self.mark_snapshot_dirty();
         self.layout_revision = self.layout_revision.wrapping_add(1);
         self.session_sequence = self.session_sequence.wrapping_add(1);
@@ -1251,19 +1278,51 @@ impl SessionActor {
         self.last_display
     }
 
-    /// The tab view the attached client sees: a direct pane view has no tab list.
-    pub(super) fn effective_tab_view(&self) -> TabView {
+    /// The tab view one client draws: its own if it attached with one, else the session's. A
+    /// direct pane view has no tab list.
+    pub(super) fn client_tab_view(&self, own: Option<TabView>) -> TabView {
         if self.direct_pane().is_none() {
-            self.tab_view
+            own.unwrap_or(self.tab_view)
         } else {
             TabView::Hidden
         }
     }
 
+    /// The pane area every client shares, in layout coordinates.
     pub(super) fn content_area(&self) -> Rect {
         let display = self.layout_display();
-        self.effective_tab_view()
-            .content_area(display.columns, display.rows)
+        let view = if self.direct_pane().is_none() {
+            self.layout_view
+        } else {
+            TabView::Hidden
+        };
+        view.content_area(display.columns, display.rows)
+    }
+
+    /// Where one client's terminal shows the shared layout.
+    pub(super) fn placement(&self, client: &AttachedClient) -> Placement {
+        let own = self
+            .client_tab_view(client.tab_view)
+            .content_area(client.display.columns, client.display.rows);
+        Placement::new(self.content_area(), own)
+    }
+
+    /// Move the tab list to its next place: on the current client alone if it attached with a view
+    /// of its own, else for the session.
+    pub(super) fn cycle_tab_view(&mut self) {
+        let own = self
+            .current_client
+            .and_then(|id| self.clients.get(&id))
+            .and_then(|client| Some((client.id, client.tab_view?)));
+        let Some((id, view)) = own else {
+            self.set_tab_view(self.tab_view.next());
+            return;
+        };
+        let next = view.next();
+        self.update_client_display(id, |client| {
+            client.tab_view = Some(next);
+            client.display = normalized_display(client.display, next);
+        });
     }
 
     /// Switch the session's tab view. The tab list sits outside the pane area, so the usable
@@ -1276,10 +1335,20 @@ impl SessionActor {
         self.sidebar_scroll = 0;
         // The stored displays were normalized against the old view and must be re-normalized
         // before anything derives geometry from them.
-        let effective = self.effective_tab_view();
-        self.last_display = normalized_display(self.last_display, effective);
+        let direct = self.direct_pane().is_some();
         for client in self.clients.values_mut() {
-            client.display = normalized_display(client.display, effective);
+            let own = if direct {
+                TabView::Hidden
+            } else {
+                client.tab_view.unwrap_or(view)
+            };
+            client.display = normalized_display(client.display, own);
+        }
+        if let Some(layout) = self.policy_layout() {
+            self.adopt_layout(layout);
+        } else {
+            self.last_display = normalized_display(self.last_display, view);
+            self.layout_view = view;
         }
         let area = self.content_area();
         for tab in &mut self.tabs {
@@ -1298,6 +1367,20 @@ impl SessionActor {
             self.config.floating.default_width_percent,
             self.config.floating.default_height_percent,
         )
+    }
+
+    /// Move the tab at `from` so that it ends up at `to`.
+    ///
+    /// The active tab stays active even when its own position changes. Both positions must exist.
+    pub(super) fn move_tab(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active_tab = index_after_move(self.active_tab, from, to);
+        self.force_full = true;
+        self.relayout();
     }
 
     pub(super) fn active_tab(&self) -> Option<&Tab> {

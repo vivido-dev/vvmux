@@ -737,6 +737,8 @@ mod tests {
             "new-tab",
             "next-tab",
             "previous-tab",
+            "move-tab-previous",
+            "move-tab-next",
             "tab-navigator",
             "rename-tab",
             "confirm-close-pane",

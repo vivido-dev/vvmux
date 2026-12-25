@@ -95,6 +95,7 @@ impl SessionAdapter {
                     // whoever is watching it.
                     media: crate::ipc::MediaRequest::IfVacant,
                     read_only: false,
+                    tab_view: None,
                 })?;
             match reader.recv_server()? {
                 ServerMessage::Attached { session, .. } => Ok((reader, writer, session, !vivid)),

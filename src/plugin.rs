@@ -2408,7 +2408,7 @@ fn events(target: &str, after_sequence: Option<u64>) -> io::Result<()> {
             allow_focused: false,
             method: AutomationMethod::Plugin(PluginMethod::EventSubscribe { after_sequence }),
         }))?;
-    crate::automation::stream_events(&mut reader, 1)
+    crate::automation::stream_events(&mut reader, 1, false)
 }
 
 fn job_target(job_id: &str) -> io::Result<&str> {

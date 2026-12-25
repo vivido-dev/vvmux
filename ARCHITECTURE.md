@@ -64,7 +64,17 @@ Role changes reset the exclusive projection, but each client keeps its bridge an
 attach must put `Attached` on the stream before any projection.
 
 The layout display is derived, not reported: `general.window_size` picks columns and rows from the
-clients that can type, and cell pixels come from the presenter. Input from a client passes through
+clients that can type, and cell pixels come from the presenter. `layout_view` is the tab view whose
+pane area the layout takes inside that display. Clients that attached with a view of their own can
+leave the panes different room at the same size, so `smallest` and `largest` then compare pane areas
+and the layout display is all pane area (`Hidden`).
+
+A client's tab list decides where the shared layout starts on its terminal. `session/placement.rs`
+holds that offset, and everything crossing between the two coordinate systems goes through it: the
+composed cells and cursor, pointer cells and pixels, media nodes and overlay windows, and screenshot
+crops. Automation pointer input names layout cells and is never moved. A client whose placement
+changes while the layout does not (its own `cycle-tab-view`, or a resize that does not set the size)
+forces a media sync, since no relayout would. Input from a client passes through
 `begin_client_input`, which refuses read-only clients, records the current client for routing, and
 assigns the owner of any transient UI the message opens. The owner is cleared once that UI closes.
 
@@ -320,7 +330,7 @@ checked pixel dimensions; Windows accepts the same internal call and continues u
 This is the sole scoped PTY media exception in vvmux and does not change the Vivid wire stack.
 
 ```text
-Vivi → inner vvmux presenter → VVMX 30 → outer vvmux producer → Vivido
+Vivi → inner vvmux presenter → VVMX 31 → outer vvmux producer → Vivido
 ```
 
 
@@ -331,7 +341,7 @@ edit carries its full surface key, original editor and revision, and a sequence
 number. The native client and server share a monotonic clock. Serialization,
 IPC queueing and locking all consume the original one-second input lifetime.
 Clearing an excerpt retires its revisions. Detach and session replacement retire
-the attachment's grants and pending publications. Version 28 also carries the automation additions for pane lifecycle, paced mouse input, output observations and row-scoped text waits. Version 29 adds receiver-paced file transfers. Version 30 adds attachment-scoped terminal input. Both binaries must use VVMX 30.
+the attachment's grants and pending publications. Version 28 also carries the automation additions for pane lifecycle, paced mouse input, output observations and row-scoped text waits. Version 29 adds receiver-paced file transfers. Version 30 adds attachment-scoped terminal input. Version 31 adds tab moves, a client's own tab view, and the record that ends an event subscription. Both binaries must use VVMX 31.
 
 ### Foreground terminal input
 
@@ -603,7 +613,10 @@ Screen, layout, focus, configuration, and media revisions coalesce at the existi
 pane and plugin lifecycle entries remain individually ordered. Persistent VVMX subscribers use a
 dedicated bounded writer and consume neither automation-waiter nor job slots. The actor only uses
 `try_send` toward subscribers and the supervisor, so a stalled client or runtime cannot delay PTY,
-render, or media work; overflow becomes an explicit sequence gap. The supervisor permission-checks
+render, or media work; overflow becomes an explicit sequence gap. A subscription the server ends
+closes with `SubscriptionEnded` and a reason, written after the events already queued for it within
+one bounded wait; `msg subscribe` streams survive the plugin system being turned off, and only
+subscriptions that belong to it end then. The supervisor permission-checks
 manifest hooks, activates `session` runtimes, and dispatches native protocol events or Component
 `on-event` calls on bounded per-plugin workers. Broker-triggered mutations retain correlation and
 causation identity, hooks exclude self-caused events by default, and dispatch stops at depth eight.

@@ -12,6 +12,13 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputKind {
+    Key,
+    Action,
+    Pointer,
+}
+
 impl SessionActor {
     pub(super) fn handle_client(
         &mut self,
@@ -30,6 +37,7 @@ impl SessionActor {
                 outer,
                 media,
                 read_only,
+                tab_view,
             } => {
                 let view = match target {
                     AttachmentTarget::Session => AttachmentView::Session,
@@ -95,7 +103,7 @@ impl SessionActor {
                 let display = normalized_display(
                     display,
                     if matches!(view, AttachmentView::Session) {
-                        self.tab_view
+                        tab_view.unwrap_or(self.tab_view)
                     } else {
                         TabView::Hidden
                     },
@@ -111,6 +119,7 @@ impl SessionActor {
                         id,
                         writer: Arc::clone(&writer),
                         display,
+                        tab_view,
                         vivid,
                         media_enabled: media != crate::ipc::MediaRequest::Never,
                         shared_visuals: SharedVisualState::default(),
@@ -165,7 +174,9 @@ impl SessionActor {
                     // Detached tabs were laid out against the placeholder host, so floats authored
                     // by percentages re-proportion onto the attaching host — and any float keeps
                     // fitting — before the first text or media projection is published.
-                    self.last_display = self.policy_display().unwrap_or(display);
+                    if let Some(layout) = self.policy_layout() {
+                        self.adopt_layout(layout);
+                    }
                     if matches!(view, AttachmentView::Session) {
                         let area = self.content_area();
                         for tab in &mut self.tabs {
@@ -211,7 +222,7 @@ impl SessionActor {
                 }
             }
             ClientMessage::Input(bytes) => {
-                if self.begin_client_input(id, false) {
+                if self.begin_client_input(id, InputKind::Key) {
                     self.input(bytes);
                 }
             }
@@ -250,7 +261,7 @@ impl SessionActor {
                 let _ = (route, sequence, event);
             }
             ClientMessage::KeyInput { bytes, keys } => {
-                if self.begin_client_input(id, false) {
+                if self.begin_client_input(id, InputKind::Key) {
                     let mut offset = 0;
                     for key in &keys {
                         if key.start < offset
@@ -301,12 +312,12 @@ impl SessionActor {
                 }
             }
             ClientMessage::Mouse(mouse) => {
-                if self.begin_client_input(id, false) {
+                if self.begin_client_input(id, InputKind::Pointer) {
                     self.mouse(mouse, false);
                 }
             }
             ClientMessage::PixelMouse(mouse) => {
-                if self.begin_client_input(id, false) {
+                if self.begin_client_input(id, InputKind::Pointer) {
                     self.mouse(mouse, true);
                 }
             }
@@ -323,14 +334,8 @@ impl SessionActor {
             }
             ClientMessage::Resize(display) => {
                 if let Some(client) = self.clients.get(&id) {
-                    let display = normalized_display(
-                        display,
-                        if self.direct_pane().is_none() {
-                            self.tab_view
-                        } else {
-                            TabView::Hidden
-                        },
-                    );
+                    let display =
+                        normalized_display(display, self.client_tab_view(client.tab_view));
                     // A client may re-send its display without changing it: browser presenters
                     // report every dimension probe, not only real resizes. Relaying a phantom
                     // resize would bump `layout_revision`, so `should_sync_media` would rebuild
@@ -338,20 +343,16 @@ impl SessionActor {
                     // projected. Only a display that actually changed is a resize.
                     if is_display_change(Some(client.display), display) {
                         self.client_activity = self.client_activity.wrapping_add(1);
-                        if let Some(client) = self.clients.get_mut(&id) {
+                        let activity = self.client_activity;
+                        self.update_client_display(id, |client| {
                             client.display = display;
-                            client.activity = self.client_activity;
-                            client.force_full = true;
-                        }
-                        // Whether the panes follow depends on `general.window_size`; this client
-                        // repaints at its new size either way.
-                        self.refresh_layout_display();
-                        self.schedule_render();
+                            client.activity = activity;
+                        });
                     }
                 }
             }
             ClientMessage::Action(action) => {
-                if self.direct_pane().is_none() && self.begin_client_input(id, true) {
+                if self.direct_pane().is_none() && self.begin_client_input(id, InputKind::Action) {
                     self.action(action);
                 }
             }
@@ -955,7 +956,7 @@ impl SessionActor {
                 });
             }
             ClientMessage::FloatingEdit { mode_id, command } => {
-                if self.begin_client_input(id, false) && self.ui_takes_current_input() {
+                if self.begin_client_input(id, InputKind::Key) && self.ui_takes_current_input() {
                     self.float_edit(mode_id, command);
                 }
             }
@@ -1054,19 +1055,26 @@ impl SessionActor {
     /// Admit one input-bearing message from client `id`, or refuse it for a read-only client.
     ///
     /// Makes `id` the current client and, while no transient UI is open, its owner-to-be, so a
-    /// menu opened by this message belongs to this client. `supersede` is for deliberate
-    /// commands: they close another client's open UI instead of being refused behind it.
-    pub(super) fn begin_client_input(&mut self, id: u64, supersede: bool) -> bool {
+    /// menu opened by this message belongs to this client. A deliberate action can close
+    /// another client's open UI.
+    fn begin_client_input(&mut self, id: u64, kind: InputKind) -> bool {
         let Some(client) = self.clients.get_mut(&id) else {
             return false;
         };
         if client.read_only {
             return false;
         }
-        self.client_activity = self.client_activity.wrapping_add(1);
-        client.activity = self.client_activity;
+        // Hit test the layout the pointer saw. Letting a click or hover take over
+        // sizing can move a split under it before the press even reaches the pane.
+        if kind != InputKind::Pointer {
+            self.client_activity = self.client_activity.wrapping_add(1);
+            client.activity = self.client_activity;
+        }
         self.current_client = Some(id);
-        if supersede && self.ui_owner.is_some_and(|owner| owner != id) && self.owned_ui_active() {
+        if kind == InputKind::Action
+            && self.ui_owner.is_some_and(|owner| owner != id)
+            && self.owned_ui_active()
+        {
             self.cancel_pointer_drag(true);
             self.mouse_selection_drag = None;
             self.end_float_mode(true);
@@ -1076,18 +1084,53 @@ impl SessionActor {
         if !self.owned_ui_active() {
             self.ui_owner = Some(id);
         }
-        // `latest` sizing follows whoever is typing.
-        if self.config.general.window_size == crate::config::WindowSize::Latest {
+        if kind != InputKind::Pointer
+            && self.config.general.window_size == crate::config::WindowSize::Latest
+        {
             self.refresh_layout_display();
         }
         true
     }
 
-    /// The display panes are laid out for, from the attached clients by `general.window_size`.
+    /// Change what one client's terminal has room for, and bring everything drawn on it up to date.
+    ///
+    /// Whether the panes follow depends on `general.window_size`; this client repaints either way.
+    pub(super) fn update_client_display(
+        &mut self,
+        id: u64,
+        change: impl FnOnce(&mut AttachedClient),
+    ) {
+        let Some(client) = self.clients.get(&id) else {
+            return;
+        };
+        let before = self.placement(client);
+        if let Some(client) = self.clients.get_mut(&id) {
+            change(client);
+            client.force_full = true;
+        }
+        let relaid = self.refresh_layout_display();
+        // A new layout publishes media by itself. When only this terminal's place for the same
+        // layout moved, nothing else would tell its images to move along.
+        let moved = self
+            .clients
+            .get(&id)
+            .is_some_and(|client| client.vivid && self.placement(client) != before);
+        if !relaid && moved {
+            self.sync_media(true);
+        }
+        self.schedule_render();
+    }
+
+    /// The display panes are laid out for and the tab view that shares it, from the attached
+    /// clients by `general.window_size`.
     ///
     /// Columns and rows follow the policy. Canonical cell pixels follow the presenter, or the
     /// latest sizing client when vacant; other bridges map that layout to their own target.
-    pub(super) fn policy_display(&self) -> Option<DisplayMetrics> {
+    ///
+    /// Clients that put the tab list in different places leave the panes different amounts of
+    /// room at the same terminal size. The smallest or largest is then taken over that room, not
+    /// over the terminals, and the result is a display that is all pane area.
+    pub(super) fn policy_layout(&self) -> Option<(DisplayMetrics, TabView)> {
         // A read-only watcher resizing its window must not re-lay out the panes under whoever is
         // typing; it counts only while nobody else is attached.
         let typists = self.clients.values().any(|client| !client.read_only);
@@ -1095,29 +1138,64 @@ impl SessionActor {
             .clients
             .values()
             .filter(|client| !typists || !client.read_only)
-            .map(|client| (client.activity, client.display))
             .collect::<Vec<_>>();
-        let latest = sizing.iter().max_by_key(|(activity, _)| *activity)?.1;
-        let (columns, rows) = match self.config.general.window_size {
-            crate::config::WindowSize::Latest => (latest.columns, latest.rows),
-            crate::config::WindowSize::Smallest => (
-                sizing.iter().map(|(_, display)| display.columns).min()?,
-                sizing.iter().map(|(_, display)| display.rows).min()?,
-            ),
-            crate::config::WindowSize::Largest => (
-                sizing.iter().map(|(_, display)| display.columns).max()?,
-                sizing.iter().map(|(_, display)| display.rows).max()?,
-            ),
+        let latest = *sizing.iter().max_by_key(|client| client.activity)?;
+        let latest_view = self.client_tab_view(latest.tab_view);
+        let same_view = sizing
+            .iter()
+            .all(|client| self.client_tab_view(client.tab_view) == latest_view);
+        let room = |client: &AttachedClient| {
+            if same_view {
+                (client.display.columns, client.display.rows)
+            } else {
+                let area = self
+                    .client_tab_view(client.tab_view)
+                    .content_area(client.display.columns, client.display.rows);
+                (area.width, area.height)
+            }
+        };
+        let shared_view = if same_view {
+            latest_view
+        } else {
+            TabView::Hidden
+        };
+        let columns = sizing.iter().map(|client| room(client).0);
+        let rows = sizing.iter().map(|client| room(client).1);
+        let (columns, rows, view) = match self.config.general.window_size {
+            crate::config::WindowSize::Latest => {
+                (latest.display.columns, latest.display.rows, latest_view)
+            }
+            crate::config::WindowSize::Smallest => (columns.min()?, rows.min()?, shared_view),
+            crate::config::WindowSize::Largest => (columns.max()?, rows.max()?, shared_view),
         };
         let cells = self
             .presenter_client()
-            .map_or(latest, |client| client.display);
-        Some(DisplayMetrics {
-            columns,
-            rows,
-            cell_width: cells.cell_width,
-            cell_height: cells.cell_height,
-        })
+            .map_or(latest.display, |client| client.display);
+        Some((
+            DisplayMetrics {
+                columns,
+                rows,
+                cell_width: cells.cell_width,
+                cell_height: cells.cell_height,
+            },
+            view,
+        ))
+    }
+
+    /// Lay panes out for `layout` from now on. Returns whether that is a change.
+    pub(super) fn adopt_layout(&mut self, (display, view): (DisplayMetrics, TabView)) -> bool {
+        // One pane over the whole terminal says nothing about where the session's tab list goes
+        // once that view is over.
+        let view = if self.direct_pane().is_some() {
+            self.layout_view
+        } else {
+            view
+        };
+        let changed =
+            is_display_change(Some(self.last_display), display) || self.layout_view != view;
+        self.last_display = display;
+        self.layout_view = view;
+        changed
     }
 
     /// Re-derive the layout display and, when it moved, lay every pane out for it.
@@ -1125,13 +1203,12 @@ impl SessionActor {
     /// Geometry-bound interaction — drags, float editing, pointer state — is cancelled, exactly as
     /// a host resize always did. Returns whether the layout changed.
     pub(super) fn refresh_layout_display(&mut self) -> bool {
-        let Some(next) = self.policy_display() else {
+        let Some(layout) = self.policy_layout() else {
             return false;
         };
-        if !is_display_change(Some(self.last_display), next) {
+        if !self.adopt_layout(layout) {
             return false;
         }
-        self.last_display = next;
         self.cancel_pointer_drag(true);
         self.invalidate_mouse_selection_state();
         self.end_float_mode(true);

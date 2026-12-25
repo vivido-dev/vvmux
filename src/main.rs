@@ -109,6 +109,9 @@ enum Command {
     Attach {
         #[arg(short = 't', long = "target", default_value = "default")]
         target: String,
+        /// Require the exact `session_instance` reported by `msg layout`.
+        #[arg(long)]
+        expect_instance: Option<String>,
         /// Attach directly to one pane instead of the complete session UI.
         #[arg(long, conflicts_with = "alias")]
         pane_id: Option<u64>,
@@ -128,6 +131,10 @@ enum Command {
         /// Watch without sending input: keys, mouse, and actions from this client are ignored.
         #[arg(short = 'r', long)]
         read_only: bool,
+        /// Where this terminal alone shows the tab list, instead of where the session has it.
+        /// `Ctrl-b T` then cycles only this terminal.
+        #[arg(long, value_enum, conflicts_with_all = ["pane_id", "alias"])]
+        tab_view: Option<tab_view::TabView>,
     },
     /// List live sessions owned by this user.
     List {
@@ -158,6 +165,9 @@ enum Command {
     KillSession {
         #[arg(short = 't', long = "target")]
         target: String,
+        /// Require the exact `session_instance` reported by `msg layout`.
+        #[arg(long)]
+        expect_instance: Option<String>,
     },
     /// Control and inspect individual panes in a running session.
     Msg {
@@ -268,6 +278,8 @@ enum Command {
         session: String,
         #[arg(long)]
         layout: Option<PathBuf>,
+        #[arg(long, conflicts_with = "layout")]
+        fallback_layout: Option<PathBuf>,
         #[arg(long, hide = true)]
         ready_handle: Option<usize>,
     },
@@ -394,6 +406,7 @@ fn run(cli: Cli) -> io::Result<()> {
         None => client::attach(
             "default",
             client::JoinOptions::default(),
+            None,
             true,
             ipc::AttachmentTarget::Session,
             cli.config.as_deref(),
@@ -412,6 +425,7 @@ fn run(cli: Cli) -> io::Result<()> {
                 client::attach(
                     &session,
                     client::JoinOptions::default(),
+                    None,
                     false,
                     ipc::AttachmentTarget::Session,
                     cli.config.as_deref(),
@@ -420,12 +434,14 @@ fn run(cli: Cli) -> io::Result<()> {
         }
         Some(Command::Attach {
             target,
+            expect_instance,
             pane_id,
             alias,
             replace,
             media,
             no_media,
             read_only,
+            tab_view,
         }) => {
             runtime::validate_session_name(&target)?;
             let attachment = match (pane_id, alias) {
@@ -442,8 +458,16 @@ fn run(cli: Cli) -> io::Result<()> {
                     (false, false) => ipc::MediaRequest::IfVacant,
                 },
                 read_only,
+                tab_view,
             };
-            client::attach(&target, join, false, attachment, cli.config.as_deref())
+            client::attach(
+                &target,
+                join,
+                expect_instance.as_deref(),
+                false,
+                attachment,
+                cli.config.as_deref(),
+            )
         }
         Some(Command::List { json }) => list_sessions(json),
         Some(Command::Doctor { target, json }) => doctor(&target, json),
@@ -454,9 +478,12 @@ fn run(cli: Cli) -> io::Result<()> {
             include_text,
             include_logs,
         }) => debug_bundle(&target, &output, include_grid, include_text, include_logs),
-        Some(Command::KillSession { target }) => {
+        Some(Command::KillSession {
+            target,
+            expect_instance,
+        }) => {
             runtime::validate_session_name(&target)?;
-            client::kill(&target)
+            client::kill(&target, expect_instance.as_deref())
         }
         Some(Command::Msg {
             target,
@@ -602,9 +629,13 @@ fn run(cli: Cli) -> io::Result<()> {
         Some(Command::Server {
             session,
             layout,
+            fallback_layout,
             ready_handle,
         }) => {
             runtime::validate_session_name(&session)?;
+            let layout = layout
+                .map(layout_file::StartupLayout::Explicit)
+                .or_else(|| fallback_layout.map(layout_file::StartupLayout::Fallback));
             server::run(session, cli.config, layout, ready_handle)
         }
         #[cfg(windows)]
@@ -612,10 +643,22 @@ fn run(cli: Cli) -> io::Result<()> {
     }
 }
 
+/// Print every running session, usable or not.
+///
+/// A server from another vvmux version is reported from its registry alone. Connecting to it could
+/// only repeat that the versions differ.
 fn list_sessions(json_output: bool) -> io::Result<()> {
     let mut sessions = Vec::new();
-    for registry in runtime::list_registries()? {
-        match server::probe(&registry.name) {
+    for registry in runtime::session_inventory()? {
+        let state = if registry.compatible() {
+            server::probe(&registry.name)
+        } else {
+            Err(server::version_mismatch(Some((
+                registry.pid,
+                registry.vvmx_version,
+            ))))
+        };
+        match state {
             Ok(()) => sessions.push(serde_json::json!({
                 "name": registry.name,
                 "pid": registry.pid,
@@ -632,7 +675,7 @@ fn list_sessions(json_output: bool) -> io::Result<()> {
                 "error": error.to_string(),
             })),
             Err(error) => eprintln!(
-                "vvmux: ignoring unresponsive session {} (pid {}): {error}",
+                "vvmux: cannot use session {} (pid {}): {error}",
                 registry.name, registry.pid
             ),
         }
@@ -640,7 +683,11 @@ fn list_sessions(json_output: bool) -> io::Result<()> {
     if json_output {
         serde_json::to_writer(
             io::stdout().lock(),
-            &serde_json::json!({"schema_version": 1, "sessions": sessions}),
+            &serde_json::json!({
+                "schema_version": 1,
+                "client_vvmx_version": ipc::VERSION,
+                "sessions": sessions,
+            }),
         )
         .map_err(io::Error::other)?;
         println!();
@@ -941,6 +988,22 @@ mod tests {
         assert!(media && !no_media && read_only);
         parse(["vvmux", "attach", "--no-media"]).unwrap();
         parse(["vvmux", "attach", "--media", "--no-media"]).unwrap_err();
+    }
+
+    #[test]
+    fn attach_tab_view_parses_and_is_refused_for_a_single_pane() {
+        let cli = parse(["vvmux", "attach", "--tab-view", "hidden"]).unwrap();
+        let Some(command) = cli.command else {
+            panic!("attach command was not parsed");
+        };
+        let Command::Attach { tab_view, .. } = *command else {
+            panic!("parsed command was not attach");
+        };
+        assert_eq!(tab_view, Some(crate::tab_view::TabView::Hidden));
+        parse(["vvmux", "attach", "--tab-view", "sideways"]).unwrap_err();
+        // One pane over the whole terminal has no tab list to place.
+        parse(["vvmux", "attach", "--tab-view", "top", "--pane-id", "1"]).unwrap_err();
+        parse(["vvmux", "attach", "--tab-view", "top", "--alias", "coder"]).unwrap_err();
     }
 
     #[test]

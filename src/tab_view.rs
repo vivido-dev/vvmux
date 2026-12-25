@@ -1,9 +1,9 @@
 //! Where the tab list is drawn: a one-row bar at the bottom or top, a sidebar on either side, or
 //! nowhere.
 //!
-//! The view is session state, so every attached client sees the same one. This module owns the
-//! geometry each view reserves and the sidebar's tree of tabs and panes; the session actor owns the
-//! state and does the drawing.
+//! The view is session state, shared by every attached client except one that attached with its
+//! own. This module owns the geometry each view reserves and the sidebar's tree of tabs and panes;
+//! the session actor owns the state and does the drawing.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,8 @@ use crate::layout::{PaneId, Rect};
 /// The widest a sidebar grows, separator included. It never takes more than a third of the host.
 const SIDEBAR_MAX_WIDTH: u16 = 24;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Where a terminal shows the session's tabs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum TabView {
     #[default]
@@ -86,6 +87,14 @@ impl TabView {
             width: rect.width - 1,
             ..rect
         })
+    }
+
+    /// Whether a host cell belongs to the tab list rather than to the panes.
+    pub fn covers(self, columns: u16, rows: u16, x: u16, y: u16) -> bool {
+        self.bar_row(rows) == Some(y)
+            || self
+                .sidebar_rect(columns, rows)
+                .is_some_and(|rect| rect.contains(x, y))
     }
 
     /// The column that divides a sidebar from the panes.
@@ -279,6 +288,9 @@ mod tests {
         assert_eq!(TabView::Left.separator_column(90, 30), Some(23));
         assert_eq!(TabView::Right.separator_column(90, 30), Some(66));
         assert_eq!(TabView::Right.sidebar_text_rect(90, 30).unwrap().x, 67);
+        assert!(TabView::Bottom.covers(90, 30, 5, 29) && !TabView::Bottom.covers(90, 30, 5, 28));
+        assert!(TabView::Left.covers(90, 30, 23, 9) && !TabView::Left.covers(90, 30, 24, 9));
+        assert!(!TabView::Hidden.covers(90, 30, 0, 29));
         // A narrow host keeps two thirds of its columns for panes.
         assert_eq!(TabView::Left.content_area(12, 5).width, 8);
     }

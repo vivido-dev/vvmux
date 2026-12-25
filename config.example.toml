@@ -6,7 +6,8 @@ prefix = "C-b"
 # default_layout = "dev"
 scrollback_lines = 10000
 # Where the tab list is drawn: "bottom", "top", "left", "right", or "hidden".
-# `cycle-tab-view` (Ctrl-b T) cycles through them at runtime.
+# `cycle-tab-view` (Ctrl-b T) cycles through them at runtime. One client can differ with
+# `vvmux attach --tab-view VIEW`.
 tab_view = "bottom"
 # Which client the panes are sized for when several clients with different terminal sizes are
 # attached: "latest" (the one that last attached, resized, or typed), "smallest", or "largest".
@@ -173,6 +174,8 @@ i = "pane-summary"
 "-" = "collapse-pane"
 "=" = "restore-collapsed-pane"
 "," = "rename-tab"
+"<" = "move-tab-previous"
+">" = "move-tab-next"
 x = "confirm-close-pane"
 s = "save-layout"
 S = "toggle-sync-input"

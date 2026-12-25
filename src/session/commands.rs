@@ -87,6 +87,13 @@ impl SessionActor {
                 self.force_full = true;
                 self.relayout();
             }
+            Action::MoveTabPrevious if !self.tabs.is_empty() => {
+                let count = self.tabs.len();
+                self.move_tab(self.active_tab, (self.active_tab + count - 1) % count);
+            }
+            Action::MoveTabNext if !self.tabs.is_empty() => {
+                self.move_tab(self.active_tab, (self.active_tab + 1) % self.tabs.len());
+            }
             Action::ClosePane => {
                 if let Some(pane) = self.active_tab().map(|tab| tab.focused) {
                     self.close_pane(pane);
@@ -117,11 +124,9 @@ impl SessionActor {
                 }
             }
             Action::ToggleSyncInput => {
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.sync_input = !tab.sync_input;
-                    self.session_sequence = self.session_sequence.wrapping_add(1);
-                    self.force_full = true;
-                    self.schedule_render();
+                if let Some(tab) = self.active_tab() {
+                    let enabled = !tab.sync_input;
+                    self.set_sync_input(self.active_tab, enabled);
                 }
             }
             Action::EnterCopyMode => {
@@ -150,7 +155,7 @@ impl SessionActor {
             Action::EnterFloatingMoveMode => self.enter_float_mode(FloatingEditKind::Move),
             Action::EnterFloatingResizeMode => self.enter_float_mode(FloatingEditKind::Resize),
             Action::Plugin(reference) => self.start_plugin_action(reference),
-            Action::CycleTabView => self.set_tab_view(self.tab_view.next()),
+            Action::CycleTabView => self.cycle_tab_view(),
             _ => {}
         }
     }

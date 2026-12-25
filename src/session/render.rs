@@ -142,10 +142,11 @@ impl SessionActor {
             return;
         };
         let display = client.display;
+        let view = self.client_tab_view(client.tab_view);
         // Graphics bytes reach only the presenter; every other terminal gets blanked placeholders.
         let kitty_graphics = client.kitty_graphics && self.presenter == Some(id);
         let with_ui = self.ui_visible_to(id);
-        let mut screen = self.compose_screen(display, with_ui);
+        let mut screen = self.compose_screen(display, view, with_ui);
         let status_tab_targets = std::mem::take(&mut self.status_tab_targets);
         let sidebar_targets = std::mem::take(&mut self.sidebar_targets);
         if !kitty_graphics {
@@ -217,18 +218,22 @@ impl SessionActor {
         }
     }
 
-    /// Draw the session as one client sees it: the shared layout at its origin, and the tab list
-    /// and prompts at the edges of this client's own terminal. `with_ui` draws the transient UI,
-    /// which only its owner sees.
+    /// Draw the session as one client sees it: the shared layout beside this client's tab list,
+    /// which `view` puts at an edge of its own terminal along with any prompt. `with_ui` draws the
+    /// transient UI, which only its owner sees.
     pub(super) fn compose_screen(
         &mut self,
         display: DisplayMetrics,
+        view: TabView,
         with_ui: bool,
     ) -> ScreenBuffer {
         let theme = self.config.resolved_theme();
         let session_view = self.direct_pane().is_none();
-        let mut screen = ScreenBuffer::new(display.columns, display.rows);
         let area = self.content_area();
+        let placement = Placement::new(area, view.content_area(display.columns, display.rows));
+        // Everything up to the tab list is drawn in layout coordinates.
+        let (columns, rows) = placement.canvas_size(display.columns, display.rows);
+        let mut screen = ScreenBuffer::new(columns, rows);
         let projections = self.attached_projections(area);
         if !projections.is_empty() {
             // Composition follows the ordered projection list; later projections overwrite
@@ -433,13 +438,13 @@ impl SessionActor {
         } else if with_ui && session_view && self.pane_menu.is_some() {
             self.draw_pane_menu(&mut screen, theme);
         }
+        let mut screen = placement.show(screen, display.columns, display.rows);
+        // The tab list covers any part of the layout this terminal has no room for.
+        screen.cursor = screen
+            .cursor
+            .filter(|(x, y)| placement.visible().contains(*x, *y));
         self.status_tab_targets.clear();
         self.sidebar_targets.clear();
-        let view = if session_view {
-            self.tab_view
-        } else {
-            TabView::Hidden
-        };
         if session_view && screen.rows > 0 {
             let rename_prompt = self
                 .tab_rename
@@ -552,7 +557,7 @@ impl SessionActor {
                         message
                     }
                 });
-                self.draw_sidebar(&mut screen, theme, message.as_deref());
+                self.draw_sidebar(&mut screen, view, theme, message.as_deref());
                 if prompt_cursor && let Some(message) = &message {
                     screen.cursor =
                         Some((sidebar.x + message.chars().count() as u16, screen.rows - 1));
@@ -614,6 +619,12 @@ impl SessionActor {
             })
             .collect::<HashSet<_>>();
         self.shared_visual_sources.clone_from(&keys);
+        let display = self.layout_display();
+        let placements = self
+            .clients
+            .values()
+            .map(|client| (client.id, self.placement(client)))
+            .collect::<HashMap<_, _>>();
         for client in self
             .clients
             .values_mut()
@@ -635,11 +646,13 @@ impl SessionActor {
                 let Some(revision) = state.revision.checked_add(1) else {
                     continue;
                 };
+                let placement = placements[&client.id];
                 let message = ServerMessage::MediaSnapshot {
                     overlay_input_epochs: Vec::new(),
                     microphones: Vec::new(),
                     revision,
-                    surfaces: surfaces
+                    surfaces: placement
+                        .surfaces_on_terminal(surfaces, display)
                         .iter()
                         .filter(|surface| surface_keys.contains(&surface.key))
                         .cloned()
@@ -649,7 +662,8 @@ impl SessionActor {
                         .filter(|track| keys.contains(&track.key))
                         .cloned()
                         .collect(),
-                    nodes: nodes
+                    nodes: placement
+                        .nodes_on_terminal(nodes)
                         .iter()
                         .filter(|node| surface_keys.contains(&node.surface))
                         .cloned()
@@ -973,7 +987,8 @@ impl SessionActor {
             ));
             self.last_projection_warning = Some(projection_key);
         }
-        let Some(writer) = writer else {
+        let presenter = self.presenter_client().map(|client| self.placement(client));
+        let (Some(writer), Some(placement)) = (writer, presenter) else {
             self.sync_shared_visuals(
                 force,
                 projection_key,
@@ -1012,11 +1027,13 @@ impl SessionActor {
             })
             .map(|source| bridge_key(source.key))
             .collect::<HashSet<_>>();
-        self.documents.reconcile(&surfaces);
-        self.file_drops.reconcile_surfaces(&surfaces);
-        let surface_count = u16::try_from(surfaces.len()).unwrap_or(u16::MAX);
+        let presented_surfaces = placement.surfaces_on_terminal(&surfaces, display);
+        let presented_nodes = placement.nodes_on_terminal(&nodes);
+        self.documents.reconcile(&presented_surfaces);
+        self.file_drops.reconcile_surfaces(&presented_surfaces);
+        let surface_count = u16::try_from(presented_surfaces.len()).unwrap_or(u16::MAX);
         let track_count = u16::try_from(sources.len()).unwrap_or(u16::MAX);
-        let node_count = u16::try_from(nodes.len()).unwrap_or(u16::MAX);
+        let node_count = u16::try_from(presented_nodes.len()).unwrap_or(u16::MAX);
         let projection_revision = self.media_projection_revision.wrapping_add(1);
         if crate::ipc::send(
             &writer,
@@ -1024,11 +1041,11 @@ impl SessionActor {
                 microphones: self.vivid.microphone_requests(),
                 overlay_input_epochs: self
                     .input_epochs
-                    .projection(&self.window_actions.route, &surfaces),
+                    .projection(&self.window_actions.route, &presented_surfaces),
                 revision: projection_revision,
-                surfaces: surfaces.clone(),
+                surfaces: presented_surfaces,
                 tracks: sources.clone(),
-                nodes: nodes.clone(),
+                nodes: presented_nodes,
                 videos_needing_keyframes,
             },
         )

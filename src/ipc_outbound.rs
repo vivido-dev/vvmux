@@ -19,7 +19,28 @@ pub(super) struct Outbound {
     cancel: ConnectionCancel,
 }
 
+/// A view of how much one connection's output queue still holds.
+#[derive(Debug, Clone)]
+pub(super) struct QueuedBytes {
+    bytes: Arc<AtomicUsize>,
+    closed: Arc<AtomicBool>,
+}
+
+impl QueuedBytes {
+    /// Whether nothing is waiting, or a closed queue means nothing more will be written.
+    pub(super) fn is_empty(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.bytes.load(Ordering::Acquire) == 0
+    }
+}
+
 impl Outbound {
+    pub(super) fn queued(&self) -> QueuedBytes {
+        QueuedBytes {
+            bytes: Arc::clone(&self.bytes),
+            closed: Arc::clone(&self.closed),
+        }
+    }
+
     pub(super) fn start(
         mut stream: Box<dyn Write + Send>,
         cancel: ConnectionCancel,

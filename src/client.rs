@@ -1,7 +1,7 @@
 // Rust guideline compliant 2026-10-07
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
@@ -26,6 +26,7 @@ use crate::client_input::{
 #[cfg(test)]
 use crate::ipc::{Action, Axis, Direction, MouseEvent, MouseKind};
 use crate::ipc::{ClientMessage, FloatingEditCommand, ServerMessage, SharedWriter};
+use crate::layout_file::StartupLayout;
 use crate::media_trace::{
     BridgeMediaTraceEvent, MediaKeyframeStage, MediaPlaybackControl, MediaTraceKind,
 };
@@ -148,6 +149,8 @@ pub struct JoinOptions {
     pub media: crate::ipc::MediaRequest,
     /// Watch without sending input.
     pub read_only: bool,
+    /// Draw the tab list here on this terminal only, instead of where the session has it.
+    pub tab_view: Option<crate::tab_view::TabView>,
 }
 
 /// The outer Vivid capability this client was started with.
@@ -164,6 +167,7 @@ struct OuterCredentials {
 pub fn attach(
     name: &str,
     join: JoinOptions,
+    expect_instance: Option<&str>,
     create: bool,
     target: crate::ipc::AttachmentTarget,
     config_path: Option<&Path>,
@@ -194,7 +198,7 @@ pub fn attach(
                 "no live session; starting a server"
             );
             let layout = resolve_startup_layout(config_path, None)?;
-            spawn_server(name, config_path, layout.as_deref())?;
+            spawn_server(name, config_path, layout.as_ref())?;
             wait_for_server(name)?
         }
         Err(error) => {
@@ -207,6 +211,8 @@ pub fn attach(
             return Err(error);
         }
     };
+
+    crate::automation::check_instance(&mut reader, &writer, expect_instance)?;
 
     // Keep outer credentials exclusively in the foreground process. Zeroizing guarantees root
     // secret bytes are overwritten when the Vivid bridge or this text-only client closes.
@@ -629,7 +635,8 @@ pub fn attach(
                     | ServerMessage::Error(_)
                     | ServerMessage::Automation(_)
                     | ServerMessage::AutomationChunk { .. }
-                    | ServerMessage::PluginEvent { .. } => break,
+                    | ServerMessage::PluginEvent { .. }
+                    | ServerMessage::SubscriptionEnded { .. } => break,
                 }
             }
             output_thread.stop();
@@ -953,6 +960,7 @@ fn request_attachment(
             outer,
             media: join.media,
             read_only: join.read_only,
+            tab_view: join.tab_view,
         },
     )?;
     match reader.recv_server()? {
@@ -3031,8 +3039,9 @@ fn release_bridge_delivery(client_writer: &BridgeClientSender, delivery_id: u64)
     }
 }
 
-pub fn kill(name: &str) -> io::Result<()> {
-    let (_reader, writer) = crate::server::connect(name)?;
+pub fn kill(name: &str, expect_instance: Option<&str>) -> io::Result<()> {
+    let (mut reader, writer) = crate::server::connect(name)?;
+    crate::automation::check_instance(&mut reader, &writer, expect_instance)?;
     send_client(&writer, &ClientMessage::Kill)
 }
 
@@ -3048,7 +3057,7 @@ pub fn create_detached(
             "session already exists",
         ))
     } else {
-        spawn_server(name, config_path, layout_path.as_deref())?;
+        spawn_server(name, config_path, layout_path.as_ref())?;
         let _ = wait_for_server(name)?;
         Ok(())
     }
@@ -3056,21 +3065,22 @@ pub fn create_detached(
 
 /// Pick the startup layout for a session that is about to be created.
 ///
-/// Order: `--layout`, then the conventional `startup.toml`, then `[general].default_layout`.
+/// An explicit `--layout` wins. Otherwise, pass `startup.toml` or `[general].default_layout`
+/// as a fallback for the server to use only when it has no usable snapshot.
 /// Only the explicit request is fatal; the two implicit sources report a problem and fall through
 /// so a stale or broken file in the config directory can never make `vvmux` unlaunchable.
 fn resolve_startup_layout(
     config_path: Option<&Path>,
     explicit: Option<&str>,
-) -> io::Result<Option<PathBuf>> {
+) -> io::Result<Option<StartupLayout>> {
     if let Some(value) = explicit {
         let path = crate::layout_file::resolve_path(value)?;
         crate::layout_file::LayoutFile::load(&path)?;
-        return Ok(Some(path));
+        return Ok(Some(StartupLayout::Explicit(path)));
     }
     if let Some(path) = crate::layout_file::startup_path() {
         match crate::layout_file::LayoutFile::load(&path) {
-            Ok(_) => return Ok(Some(path)),
+            Ok(_) => return Ok(Some(StartupLayout::Fallback(path))),
             Err(error) => eprintln!("vvmux: ignoring {}: {error}", path.display()),
         }
     }
@@ -3080,33 +3090,35 @@ fn resolve_startup_layout(
     else {
         return Ok(None);
     };
-    let path = match crate::layout_file::resolve_path(&value) {
-        Ok(path) => path,
+    match crate::layout_file::resolve_path(&value).and_then(|path| {
+        crate::layout_file::LayoutFile::load(&path)?;
+        Ok(path)
+    }) {
+        Ok(path) => Ok(Some(StartupLayout::Fallback(path))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            eprintln!(
-                "vvmux: default layout {value:?} was not found; starting with one shell pane"
-            );
-            return Ok(None);
+            eprintln!("vvmux: default layout {value:?} was not found");
+            Ok(None)
         }
-        Err(error) => return Err(error),
-    };
-    crate::layout_file::LayoutFile::load(&path)?;
-    Ok(Some(path))
+        Err(error) => {
+            eprintln!("vvmux: ignoring default layout {value:?}: {error}");
+            Ok(None)
+        }
+    }
 }
 
 fn spawn_server(
     name: &str,
     config_path: Option<&Path>,
-    layout_path: Option<&Path>,
+    layout: Option<&StartupLayout>,
 ) -> io::Result<()> {
     log::info!(
         event = "client.server.spawn",
         session = name,
         config:? = config_path.map(crate::logging::redact_path),
-        layout:? = layout_path.map(crate::logging::redact_path);
+        layout:? = layout.map(|layout| crate::logging::redact_path(layout.path()));
         "spawning session server"
     );
-    let result = crate::platform::DaemonLauncher::launch(name, config_path, layout_path);
+    let result = crate::platform::DaemonLauncher::launch(name, config_path, layout);
     match &result {
         Ok(()) => {
             log::info!(event = "client.server.ready", session = name; "session server reported ready");
@@ -4177,6 +4189,8 @@ mod tests {
             (b"\x02w", Action::ToggleTabNavigator),
             (b"\x02i", Action::ShowPaneSummary),
             (b"\x02,", Action::BeginRenameTab),
+            (b"\x02<", Action::MoveTabPrevious),
+            (b"\x02>", Action::MoveTabNext),
             (b"\x02T", Action::CycleTabView),
         ] {
             let commands = parser.feed(byte);

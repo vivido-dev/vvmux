@@ -478,6 +478,14 @@ pub enum MsgCommand {
         #[command(flatten)]
         tab: TabTarget,
     },
+    /// Move a tab to another place in the tab order. The active tab stays active.
+    MoveTab {
+        /// Where the tab ends up, counting from 0 as `display_index` does.
+        #[arg(long)]
+        index: usize,
+        #[command(flatten)]
+        tab: TabTarget,
+    },
     /// Close a tab and every pane in it.
     CloseTab {
         #[command(flatten)]
@@ -838,6 +846,9 @@ pub enum MsgCommand {
     /// instead of re-reading `get-text`. A `gap` record reports events that were dropped and is
     /// never filtered out, so a filtered stream still tells you when it missed something.
     Subscribe {
+        /// Print the session instance and journal position before any events.
+        #[arg(long)]
+        ready: bool,
         /// Replay retained events after this sequence before streaming live ones.
         #[arg(long)]
         after: Option<u64>,
@@ -1133,10 +1144,10 @@ pub fn run(
     if matches!(output, Output::TraceFollow) {
         return run_trace_follow(&mut reader, &writer, request);
     }
-    if matches!(output, Output::EventStream) {
+    if let Output::EventStream { ready } = output {
         let id = request.id;
         send_request(&writer, request)?;
-        return stream_events(&mut reader, id);
+        return stream_events(&mut reader, id, ready);
     }
     let round_trip = crate::logging::Timing::start("round_trip", request.method.name());
     send_request(&writer, request.clone())?;
@@ -1167,23 +1178,55 @@ pub fn run(
             println!();
             Ok(())
         }
-        Output::TraceFollow | Output::EventStream => {
+        Output::TraceFollow | Output::EventStream { .. } => {
             unreachable!("streaming outputs returned before the single-response path")
         }
     }
 }
 
-/// Print an event subscription's records as NDJSON until the connection ends.
+/// Print an event subscription's records as NDJSON until the server ends it.
 ///
 /// Shared by `msg subscribe` and `plugin events` so the two cannot drift in how they frame
 /// records or report a failed subscribe.
-pub(crate) fn stream_events(reader: &mut crate::ipc::RecordReader, id: u64) -> io::Result<()> {
+///
+/// # Errors
+///
+/// Fails when the subscribe is refused, stdout cannot be written, or the connection closes
+/// without an end record.
+pub(crate) fn stream_events(
+    reader: &mut crate::ipc::RecordReader,
+    id: u64,
+    ready: bool,
+) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     let mut subscribed = false;
     loop {
-        match reader.recv_server()? {
+        let message = reader.recv_server().map_err(|error| {
+            if subscribed && error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the event stream was cut off: the session server stopped unexpectedly, or this \
+                     subscriber fell too far behind; resume with --after and the last sequence read",
+                )
+            } else {
+                error
+            }
+        })?;
+        match message {
             ServerMessage::Automation(response) if response.id == id => {
-                response_result(response)?;
+                let acknowledgement = response_result(response)?;
+                if ready {
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::json!({
+                            "type": "ready",
+                            "session_instance": acknowledgement["session_instance"],
+                            "latest_sequence": acknowledgement["latest_sequence"],
+                        })
+                    )?;
+                    stdout.flush()?;
+                }
                 subscribed = true;
             }
             ServerMessage::PluginEvent { envelope, .. } if subscribed => {
@@ -1192,6 +1235,14 @@ pub(crate) fn stream_events(reader: &mut crate::ipc::RecordReader, id: u64) -> i
                 // A subscriber is usually a pipe, where stdout is block-buffered; without this an
                 // event-driven consumer would wait for a full buffer rather than for an event.
                 stdout.flush()?;
+            }
+            ServerMessage::SubscriptionEnded { reason, .. } if subscribed => {
+                writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::json!({"type": "end", "reason": reason})
+                )?;
+                return stdout.flush();
             }
             _ => {}
         }
@@ -1205,7 +1256,43 @@ pub(crate) fn request_json(
     pane_id: Option<u64>,
     allow_focused: bool,
 ) -> io::Result<serde_json::Value> {
-    crate::runtime::validate_session_name(target)?;
+    let (mut reader, writer) = crate::server::connect(target)?;
+    request_on(&mut reader, &writer, method, pane_id, allow_focused)
+}
+
+/// Check the live server on the connection that will attach or terminate it.
+///
+/// Reconnecting by name after this check would allow a replacement to receive the action.
+pub(crate) fn check_instance(
+    reader: &mut crate::ipc::RecordReader,
+    writer: &crate::ipc::SharedWriter,
+    expected: Option<&str>,
+) -> io::Result<()> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let session = request_on(
+        reader,
+        writer,
+        AutomationMethod::SessionInspect,
+        None,
+        false,
+    )?;
+    if session["session_instance"].as_str() != Some(expected) {
+        return Err(io::Error::other(
+            "session_instance_changed: the session was replaced",
+        ));
+    }
+    Ok(())
+}
+
+fn request_on(
+    reader: &mut crate::ipc::RecordReader,
+    writer: &crate::ipc::SharedWriter,
+    method: AutomationMethod,
+    pane_id: Option<u64>,
+    allow_focused: bool,
+) -> io::Result<serde_json::Value> {
     let request = AutomationRequest {
         id: 1,
         pane_id,
@@ -1217,9 +1304,9 @@ pub(crate) fn request_json(
         allow_focused,
         method,
     };
-    let (mut reader, writer) = crate::server::connect(target)?;
-    send_request(&writer, request.clone())?;
-    response_result(receive_response(&mut reader, request.id)?)
+    let id = request.id;
+    send_request(writer, request)?;
+    response_result(receive_response(reader, id)?)
 }
 
 pub(crate) fn send_request(
@@ -1297,7 +1384,7 @@ enum Output {
     Text,
     Json,
     TraceFollow,
-    EventStream,
+    EventStream { ready: bool },
     RawTranscript,
 }
 
@@ -1688,6 +1775,15 @@ fn build_request(command: MsgCommand) -> io::Result<(AutomationMethod, Option<u6
         MsgCommand::ResetTabTitle { tab } => (
             AutomationMethod::ResetTabTitle {
                 tab: tab.selector(),
+            },
+            None,
+            false,
+            Output::Json,
+        ),
+        MsgCommand::MoveTab { index, tab } => (
+            AutomationMethod::MoveTab {
+                tab: tab.selector(),
+                index,
             },
             None,
             false,
@@ -2147,6 +2243,7 @@ fn build_request(command: MsgCommand) -> io::Result<(AutomationMethod, Option<u6
             Output::Json,
         ),
         MsgCommand::Subscribe {
+            ready,
             after,
             names,
             pane_id,
@@ -2158,7 +2255,11 @@ fn build_request(command: MsgCommand) -> io::Result<(AutomationMethod, Option<u6
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "at most 16 event names, each 1..=64 bytes",
+                    format!(
+                        "at most {} event names, each 1..={} bytes",
+                        crate::ipc::EventFilter::MAX_NAMES,
+                        crate::ipc::EventFilter::MAX_NAME_BYTES
+                    ),
                 ));
             }
             (
@@ -2170,7 +2271,7 @@ fn build_request(command: MsgCommand) -> io::Result<(AutomationMethod, Option<u6
                 // subscription is session-wide.
                 None,
                 false,
-                Output::EventStream,
+                Output::EventStream { ready },
             )
         }
         MsgCommand::Wait { command } => match command {

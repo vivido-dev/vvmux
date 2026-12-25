@@ -12,6 +12,12 @@
 
 use super::*;
 
+/// Where a pointer that is over no pane is taken to be.
+///
+/// Far past the largest display `normalized_display` allows, so no pane or menu contains it, and
+/// far below the integer limit, so hit tests may still do arithmetic on it.
+const NO_CELL: (u16, u16) = (u16::MAX / 2, u16::MAX / 2);
+
 impl SessionActor {
     pub(super) fn input(&mut self, bytes: Vec<u8>) {
         if let Some(pane_id) = self.direct_pane() {
@@ -388,24 +394,31 @@ impl SessionActor {
     }
 
     pub(super) fn mouse(&mut self, mut mouse: MouseEvent, pixel_coordinates: bool) {
-        // Panes are laid out for the layout display, anchored at the origin, so a cell means the
-        // same pane on every client. The tab list, though, sits at the edge of the terminal the
-        // event came from, and pixels are that terminal's pixels. Automation uses the witness.
-        let (host, drawn_at_this_size, status_targets, sidebar_targets) = match self
-            .current_client
-            .and_then(|id| self.clients.get(&id))
-            .or_else(|| self.witness_client())
-        {
-            Some(client) => (
-                client.display,
-                client.last_screen.as_ref().is_some_and(|screen| {
-                    screen.rows == client.display.rows && screen.columns == client.display.columns
-                }),
-                client.status_tab_targets.clone(),
-                client.sidebar_targets.clone(),
-            ),
-            None => (self.layout_display(), false, Vec::new(), Vec::new()),
-        };
+        // The event is in the coordinates of the terminal it came from, which has its own tab list
+        // and pixels. Automation names a cell of the layout, where there is no tab list.
+        let area = self.content_area();
+        let (host, view, placement, drawn_at_this_size, status_targets, sidebar_targets) =
+            match self.current_client.and_then(|id| self.clients.get(&id)) {
+                Some(client) => (
+                    client.display,
+                    self.client_tab_view(client.tab_view),
+                    self.placement(client),
+                    client.last_screen.as_ref().is_some_and(|screen| {
+                        screen.rows == client.display.rows
+                            && screen.columns == client.display.columns
+                    }),
+                    client.status_tab_targets.clone(),
+                    client.sidebar_targets.clone(),
+                ),
+                None => (
+                    self.layout_display(),
+                    TabView::Hidden,
+                    Placement::new(area, area),
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            };
         self.status_tab_targets = status_targets;
         self.sidebar_targets = sidebar_targets;
         let display = DisplayMetrics {
@@ -413,9 +426,21 @@ impl SessionActor {
             cell_height: host.cell_height,
             ..self.layout_display()
         };
-        let pixels = pixel_coordinates.then_some((mouse.x, mouse.y));
+        let mut pixels = pixel_coordinates.then_some((mouse.x, mouse.y));
         if pixel_coordinates {
             mouse = pixel_mouse_to_cells(mouse, host);
+        }
+        // Only the tab list is looked up where the event really was. Panes, and the menus over
+        // them, are found where the layout has them. The tab list may cover part of the layout on
+        // this terminal, so a pointer on it is over no pane; a drag that strays there goes on.
+        let on_terminal = mouse;
+        let dragging = self.pointer_drag.is_some() || self.mouse_selection_drag.is_some();
+        if !dragging && view.covers(host.columns, host.rows, mouse.x, mouse.y) {
+            (mouse.x, mouse.y) = NO_CELL;
+            pixels = pixels.map(|_| NO_CELL);
+        } else {
+            (mouse.x, mouse.y) = placement.cell_in_layout(mouse.x, mouse.y);
+            pixels = pixels.map(|(x, y)| placement.pixel_in_layout(x, y, host));
         }
         // Another client's menu, prompt, or drag is not this pointer's to drive or cancel.
         if self.owned_ui_active() && !self.ui_takes_current_input() {
@@ -447,14 +472,14 @@ impl SessionActor {
         }
         if self.direct_pane().is_none()
             && drawn_at_this_size
-            && let Some(sidebar) = self
-                .tab_view
+            && view
                 .sidebar_rect(host.columns, host.rows)
-                .filter(|rect| rect.contains(mouse.x, mouse.y))
+                .is_some_and(|rect| rect.contains(on_terminal.x, on_terminal.y))
+            && let Some(text) = view.sidebar_text_rect(host.columns, host.rows)
         {
             // The sidebar is outside every pane, so nothing else can want this pointer event.
             if matches!(mouse.kind, MouseKind::Press | MouseKind::Wheel) {
-                self.sidebar_mouse(mouse, sidebar);
+                self.sidebar_mouse(on_terminal, text.x);
             }
             return;
         }
@@ -462,10 +487,10 @@ impl SessionActor {
             && mouse.kind == MouseKind::Press
             && mouse.button == 0
             && drawn_at_this_size
-            && self.tab_view.bar_row(host.rows) == Some(mouse.y)
+            && view.bar_row(host.rows) == Some(on_terminal.y)
             && let Some(index) = self.status_tab_targets.iter().find_map(|(range, id)| {
                 range
-                    .contains(&usize::from(mouse.x))
+                    .contains(&usize::from(on_terminal.x))
                     .then(|| self.tabs.iter().position(|tab| tab.id == *id))
                     .flatten()
             })
@@ -527,7 +552,6 @@ impl SessionActor {
         if mouse.kind == MouseKind::Press && mouse.button != 0 {
             self.mouse_click_tracker = None;
         }
-        let area = self.content_area();
         let Some((tab_id, focused, original_tree, projection)) =
             self.active_tab().and_then(|tab| {
                 // Top-down hit testing over the same ordered projections that composition paints,
@@ -722,7 +746,7 @@ impl SessionActor {
             }
         }
         if media_view_changed {
-            self.projection_changed();
+            self.pane_view_changed();
         } else if copy_view_render {
             self.schedule_render();
         }
@@ -1087,7 +1111,7 @@ impl SessionActor {
             if previous_offset == current_offset {
                 self.schedule_render();
             } else {
-                self.projection_changed();
+                self.pane_view_changed();
             }
         }
     }
@@ -1721,7 +1745,7 @@ impl SessionActor {
             self.mark_pane_screen_change(pane_id, None);
         }
         if media_view_changed {
-            self.projection_changed();
+            self.pane_view_changed();
         } else {
             self.schedule_render();
         }

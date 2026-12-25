@@ -10,6 +10,28 @@ use crate::ipc::Axis;
 use crate::layout::{PaneId, TiledNode};
 use crate::session::PaneSpawn;
 
+/// A requested layout overrides session recovery. A default only fills an empty session.
+#[derive(Debug)]
+pub(crate) enum StartupLayout {
+    Explicit(PathBuf),
+    Fallback(PathBuf),
+}
+
+impl StartupLayout {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Explicit(path) | Self::Fallback(path) => path,
+        }
+    }
+
+    pub(crate) fn flag(&self) -> &'static str {
+        match self {
+            Self::Explicit(_) => "--layout",
+            Self::Fallback(_) => "--fallback-layout",
+        }
+    }
+}
+
 /// Most tabs a layout file may declare.
 pub const MAX_LAYOUT_TABS: usize = 64;
 /// Most panes a layout file may declare.

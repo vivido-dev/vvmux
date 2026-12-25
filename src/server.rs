@@ -42,19 +42,19 @@ impl Drop for ClientSlot {
 pub fn run(
     name: String,
     config_path: Option<PathBuf>,
-    layout_path: Option<PathBuf>,
+    layout: Option<crate::layout_file::StartupLayout>,
     ready_handle: Option<usize>,
 ) -> io::Result<()> {
     log::info!(
         event = "server.start",
         session = name.as_str(),
         config:? = config_path.as_deref().map(crate::logging::redact_path),
-        layout:? = layout_path.as_deref().map(crate::logging::redact_path);
+        layout:? = layout.as_ref().map(|layout| crate::logging::redact_path(layout.path()));
         "server starting"
     );
     platform::prepare_server_process();
     let mut readiness = platform::ReadinessWriter::from_metadata(ready_handle)?;
-    match run_inner(name.clone(), config_path, layout_path, &mut readiness) {
+    match run_inner(name.clone(), config_path, layout, &mut readiness) {
         Ok(()) => {
             log::info!(
                 event = "server.exit.success",
@@ -79,7 +79,7 @@ pub fn run(
 fn run_inner(
     name: String,
     config_path: Option<PathBuf>,
-    layout_path: Option<PathBuf>,
+    layout: Option<crate::layout_file::StartupLayout>,
     readiness: &mut platform::ReadinessWriter,
 ) -> io::Result<()> {
     let paths =
@@ -99,14 +99,17 @@ fn run_inner(
             paths.remove_instance(&registry);
             context("load session config", error)
         })?;
-    let layout = layout_path
-        .as_deref()
-        .map(crate::layout_file::LayoutFile::load)
-        .transpose()
-        .map_err(|error| {
-            paths.remove_instance(&registry);
-            context("load startup layout", error)
-        })?;
+    let (explicit, fallback) = match layout {
+        Some(crate::layout_file::StartupLayout::Explicit(path)) => {
+            let plan = crate::layout_file::LayoutFile::load(&path).map_err(|error| {
+                paths.remove_instance(&registry);
+                context("load startup layout", error)
+            })?;
+            (Some(plan), None)
+        }
+        Some(crate::layout_file::StartupLayout::Fallback(path)) => (None, Some(path)),
+        None => (None, None),
+    };
     // Resolved even when persistence is off, because opting out has to discard what a previous run
     // wrote: a snapshot records working directories, and later native agent session identity, so
     // leaving one behind would keep that data for a session that asked not to have any. Failing to
@@ -147,7 +150,7 @@ fn run_inner(
     // session that existed; otherwise the conventional startup layout builds a new one. A snapshot
     // that cannot be used is reported and skipped, never fatal — losing a restore is a
     // disappointment, but failing to start is a broken multiplexer.
-    let (layout, restore, history) = match (layout, snapshot_paths.as_ref()) {
+    let (layout, restore, history) = match (explicit, snapshot_paths.as_ref()) {
         (Some(layout), _) => (Some(layout), None, None),
         (None, Some(paths)) => match restore_snapshot(&paths.snapshot) {
             Some((layout, extras)) => {
@@ -165,9 +168,19 @@ fn run_inner(
         },
         (None, None) => (None, None, None),
     };
-    start_mesh_watcher(&name);
+    // Resolve defaults only after recovery. A template can run commands and must never
+    // replace a restored session, even if it appeared since the last shutdown.
+    let layout = layout.or_else(|| {
+        let path = fallback?;
+        crate::layout_file::LayoutFile::load(&path)
+            .map_err(|error| {
+                log::warn!(event = "session.layout.fallback.failure", error:% = error;
+                "ignoring an unavailable default layout");
+            })
+            .ok()
+    });
     let actor = session::start(session::SessionOptions {
-        name,
+        name: name.clone(),
         config,
         config_path: resolved_config_path,
         vivid_endpoint: paths.vivid_socket.clone(),
@@ -182,6 +195,10 @@ fn run_inner(
     })?;
     install_signal_forwarder(actor.clone())
         .map_err(|error| context("install signal handler", error))?;
+    // Between the first panes and the first client, so no pane can be starting meanwhile. macOS
+    // cannot open a pipe close-on-exec in one step: a watcher forked at the wrong moment keeps the
+    // pipe on which a starting pane reports success, and the server would wait on it for good.
+    start_mesh_watcher(&name);
     readiness.success()?;
     log::info!(event = "server.ready"; "server ready, accepting clients");
 
@@ -220,53 +237,53 @@ fn run_inner(
     Ok(())
 }
 
-/// Provider control and `SQLite` stay in a child process, never on the session actor.
+/// Start the agent mesh watcher, if one is installed.
+///
+/// Provider control and `SQLite` stay in a child process, never on the session actor. The process
+/// has been created by the time this returns; only waiting for it to exit happens on a thread.
 fn start_mesh_watcher(name: &str) {
     if std::env::var("AGENT_MESH_WATCH").as_deref() == Ok("off") {
         return;
     }
-    let name = name.to_owned();
-    let _ = thread::Builder::new()
-        .name("agent-mesh".into())
-        .spawn(move || {
-            let program = std::env::var_os("AGENT_MESH_BIN").unwrap_or_else(|| "vvagent".into());
-            // A pane keeps its id when it is moved to another frame, but its `f` changes, and the
-            // environment a pane inherited at spawn cannot be edited afterwards. The watcher
-            // re-derives addresses from `layout`, which is already the authoritative view.
-            let reconcile = std::env::current_exe().ok().map(|exe| {
-                let executable = exe.to_string_lossy().into_owned();
-                #[cfg(windows)]
-                let executable = format!("\"{executable}\"");
-                #[cfg(unix)]
-                let executable = format!("'{}'", executable.replace('\'', "'\\''"));
-                format!("{executable} msg --target {name} layout")
-            });
-            let mut command = std::process::Command::new(program);
-            command
-                .args([
-                    "watch",
-                    "--runtime",
-                    "vvmux",
-                    "--instance",
-                    &name,
-                    "--parent-pid",
-                    &std::process::id().to_string(),
-                ])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            if let Some(reconcile) = &reconcile {
-                command.args(["--reconcile", reconcile]);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                command.creation_flags(0x0800_0000)
-            };
-            if let Ok(mut child) = command.spawn() {
-                let _ = child.wait();
-            }
-        });
+    let program = std::env::var_os("AGENT_MESH_BIN").unwrap_or_else(|| "vvagent".into());
+    // A pane keeps its id when it is moved to another frame, but its `f` changes, and the
+    // environment a pane inherited at spawn cannot be edited afterwards. The watcher re-derives
+    // addresses from `layout`, which is already the authoritative view.
+    let reconcile = std::env::current_exe().ok().map(|exe| {
+        let executable = exe.to_string_lossy().into_owned();
+        #[cfg(windows)]
+        let executable = format!("\"{executable}\"");
+        #[cfg(unix)]
+        let executable = format!("'{}'", executable.replace('\'', "'\\''"));
+        format!("{executable} msg --target {name} layout")
+    });
+    let mut command = std::process::Command::new(program);
+    command
+        .args([
+            "watch",
+            "--runtime",
+            "vvmux",
+            "--instance",
+            name,
+            "--parent-pid",
+            &std::process::id().to_string(),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(reconcile) = &reconcile {
+        command.args(["--reconcile", reconcile]);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000)
+    };
+    if let Ok(mut child) = command.spawn() {
+        let _ = thread::Builder::new()
+            .name("agent-mesh".into())
+            .spawn(move || child.wait());
+    }
 }
 
 /// Load a session snapshot and lower its shape, or report why it will not be used.
@@ -327,8 +344,18 @@ fn context(operation: &str, error: io::Error) -> io::Error {
 }
 
 pub fn connect(name: &str) -> io::Result<(ipc::RecordReader, SharedWriter)> {
+    connect_with_timeout(name, None)
+}
+
+fn connect_with_timeout(
+    name: &str,
+    timeout: Option<Duration>,
+) -> io::Result<(ipc::RecordReader, SharedWriter)> {
     let paths = RuntimePaths::for_session(name)?;
     let stream = platform::connect_session(&paths.socket)?;
+    if let Some(timeout) = timeout {
+        stream.set_read_deadline(timeout)?;
+    }
     let _preface = crate::logging::Timing::start("preface", "connect");
     ipc::establish(stream, ChannelKind::Control)
         .map_err(|error| describe_peer_version(&paths, error))
@@ -343,7 +370,14 @@ fn describe_peer_version(paths: &RuntimePaths, error: io::Error) -> io::Error {
     if error.kind() != io::ErrorKind::InvalidData || error.to_string() != ipc::VERSION_MISMATCH {
         return error;
     }
-    let detail = match paths.foreign_registry_identity() {
+    version_mismatch(paths.foreign_registry_identity())
+}
+
+/// The error for a session server that speaks another VVMX version.
+///
+/// `identity` is the PID and version the server recorded, when its registry could be read.
+pub fn version_mismatch(identity: Option<(u32, Option<u16>)>) -> io::Error {
+    let detail = match identity {
         Some((pid, Some(version))) => {
             format!("; session server PID {pid} speaks VVMX v{version}")
         }
@@ -351,7 +385,7 @@ fn describe_peer_version(paths: &RuntimePaths, error: io::Error) -> io::Error {
         None => String::new(),
     };
     io::Error::new(
-        error.kind(),
+        io::ErrorKind::InvalidData,
         format!(
             "{}{detail}, this build speaks VVMX v{}",
             ipc::VERSION_MISMATCH,
@@ -361,7 +395,9 @@ fn describe_peer_version(paths: &RuntimePaths, error: io::Error) -> io::Error {
 }
 
 pub fn probe(name: &str) -> io::Result<()> {
-    let (mut reader, writer) = connect(name)?;
+    // A stopped server may accept a connection but never send a preface or a pong.
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+    let (mut reader, writer) = connect_with_timeout(name, Some(PROBE_TIMEOUT))?;
     writer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

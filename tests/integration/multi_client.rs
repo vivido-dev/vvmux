@@ -195,6 +195,12 @@ impl Client {
         self.input.send(bytes).unwrap();
     }
 
+    /// Left-click and release at a zero-based cell of this client's own terminal.
+    fn click(&self, x: u16, y: u16) {
+        let (column, row) = (x + 1, y + 1);
+        self.send(format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m").as_bytes());
+    }
+
     /// Wait until this client's screen satisfies `reached`.
     fn wait_for(&mut self, what: &str, reached: impl Fn(&Terminal) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -605,6 +611,280 @@ fn clients_share_a_session_and_detaching_one_leaves_the_others_intact() {
     );
 }
 
+fn row_text(screen: &Terminal, row: isize) -> String {
+    screen.extract_rows_physical(row, 1)
+}
+
+fn layout(runtime: &Path, config: &Path, session: &str) -> Value {
+    json(message(runtime, config, session, &["layout"]))
+}
+
+/// Poll `layout` until `reached` holds, and return it.
+fn wait_for_layout(
+    runtime: &Path,
+    config: &Path,
+    session: &str,
+    what: &str,
+    reached: impl Fn(&Value) -> bool,
+) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let layout = layout(runtime, config, session);
+        if reached(&layout) {
+            return layout;
+        }
+        assert!(Instant::now() < deadline, "never saw {what}: {layout}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn clicking_a_pane_uses_the_drawn_split_before_latest_sizing_changes() {
+    let directory = temporary_runtime("vvmt-");
+    let runtime = directory.path().to_path_buf();
+    let config = write_echo_session(&runtime, "window_size = \"latest\"\n");
+    let session = unique("latest");
+    create_detached(&runtime, &config, &session);
+    let _guard = SessionGuard {
+        runtime: runtime.clone(),
+        name: session.clone(),
+    };
+    json(message(
+        &runtime,
+        &config,
+        &session,
+        &["split", "horizontal", "--pane-id", "1"],
+    ));
+    let mut bare = Client::attach(&runtime, &session, 100, 30, "--tab-view hidden", &[]);
+    bare.wait_for("both panes", |screen| {
+        row_text(screen, 0).matches('┌').count() == 2
+    });
+    let sidebar = Client::attach(&runtime, &session, 100, 30, "--tab-view left", &[]);
+    wait_for_layout(
+        &runtime,
+        &config,
+        &session,
+        "the sidebar layout",
+        |layout| layout["area"]["width"] == 76,
+    );
+    sidebar.click(30, 10);
+    wait_for_layout(&runtime, &config, &session, "left focus", |layout| {
+        layout["tabs"][0]["focused_pane_id"] == 1
+    });
+    // The split is at 38. Recomputing the layout at 100 columns before hit testing
+    // would move the divider to 50 and deliver this click to the left pane.
+    bare.click(44, 10);
+    wait_for_layout(&runtime, &config, &session, "right focus", |layout| {
+        layout["tabs"][0]["focused_pane_id"] == 2 && layout["area"]["width"] == 76
+    });
+    bare.send(b"typing");
+    wait_for_layout(
+        &runtime,
+        &config,
+        &session,
+        "typing resizes the panes",
+        |layout| layout["area"]["width"] == 100,
+    );
+}
+
+/// Clients of one session may each put the tab list elsewhere, or nowhere. The panes then start
+/// at a different cell on each terminal, and a click must mean the pane drawn under it.
+#[test]
+fn each_client_can_place_the_tab_list_for_itself() {
+    let directory = temporary_runtime("vvmt-");
+    let runtime = directory.path().to_path_buf();
+    let config = write_echo_session(&runtime, "window_size = \"smallest\"\n");
+    let session = unique("views");
+    create_detached(&runtime, &config, &session);
+    let _guard = SessionGuard {
+        runtime: runtime.clone(),
+        name: session.clone(),
+    };
+    let send = |arguments: &[&str]| json(message(&runtime, &config, &session, arguments));
+    send(&["split", "horizontal", "--pane-id", "1"]);
+    send(&["rename-tab", "--name", "work"]);
+    send(&["new-tab", "--name", "logs"]);
+    let tabs = layout(&runtime, &config, &session);
+    let (work, logs) = (
+        tabs["tabs"][0]["tab_id"].clone(),
+        tabs["tabs"][1]["tab_id"].clone(),
+    );
+    send(&["select-tab", "--tab-id", &work.to_string()]);
+
+    let mut bar = Client::attach(&runtime, &session, 100, 30, "", &[]);
+    let instance = tabs["session_instance"].as_str().unwrap();
+    let mut bare = Client::attach(
+        &runtime,
+        &session,
+        100,
+        30,
+        &format!("--tab-view hidden --expect-instance {instance}"),
+        &[],
+    );
+    let mut sidebar = Client::attach(&runtime, &session, 100, 30, "--tab-view left", &[]);
+    let listing = wait_for_clients(&runtime, &config, &session, "three clients", |listing| {
+        client_ids(listing).len() == 3
+    });
+    let mut views = listing["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|client| client["tab_view"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    views.sort_unstable();
+    assert_eq!(views, ["bottom", "hidden", "left"], "{listing}");
+    // The bar takes a row and the sidebar 24 columns, so 76x29 is what all three have room for.
+    let area = wait_for_layout(&runtime, &config, &session, "the shared area", |layout| {
+        layout["area"]["width"] == 76
+    })["area"]
+        .clone();
+    assert_eq!(
+        (&area["x"], &area["y"], &area["height"]),
+        (&0.into(), &0.into(), &29.into()),
+        "{area}"
+    );
+
+    // Only the clients that want a tab list have one, and the panes start beside it.
+    bar.wait_for("a tab bar in the last row", |screen| {
+        row_text(screen, 29).contains("logs") && row_text(screen, 0).starts_with('┌')
+    });
+    sidebar.wait_for("a sidebar left of the panes", |screen| {
+        let text = screen.visible_text(0);
+        text.contains("logs") && row_text(screen, 0).chars().nth(24) == Some('┌')
+    });
+    bare.wait_for("panes and no tab list", |screen| {
+        let text = screen.visible_text(0);
+        text.contains("READY") && !text.contains("logs") && row_text(screen, 0).starts_with('┌')
+    });
+
+    let focused = |pane: u64| {
+        wait_for_layout(&runtime, &config, &session, "the clicked pane", |layout| {
+            layout["active_tab_id"] == work && layout["tabs"][0]["focused_pane_id"] == pane
+        })
+    };
+    // The panes meet at layout column 38. Column 54 is right of that on a bare terminal, but the
+    // sidebar moves the same column back into the left pane.
+    bare.click(54, 10);
+    focused(2);
+    sidebar.click(54, 10);
+    focused(1);
+    sidebar.click(80, 10);
+    focused(2);
+    bar.click(10, 10);
+    focused(1);
+
+    // Each tab list answers its own client's clicks.
+    // The active tab lists its two panes, so the next tab is in the fourth row.
+    sidebar.click(4, 3);
+    wait_for_layout(&runtime, &config, &session, "logs by sidebar", |layout| {
+        layout["active_tab_id"] == logs
+    });
+    bar.click(3, 29);
+    wait_for_layout(&runtime, &config, &session, "work by tab bar", |layout| {
+        layout["active_tab_id"] == work
+    });
+    // The same cells are plain pane or empty space where there is no tab list.
+    bare.click(60, 10);
+    focused(2);
+    bare.click(4, 1);
+    focused(1);
+    bare.click(3, 29);
+    bare.click(60, 10);
+    focused(2);
+
+    // `C-b T` on a client with its own view changes that client only.
+    sidebar.send(b"\x02T");
+    sidebar.wait_for("the sidebar on the right", |screen| {
+        row_text(screen, 0).starts_with('┌') && screen.visible_text(0).contains("logs")
+    });
+    sidebar.click(54, 10);
+    focused(2);
+    sidebar.click(10, 10);
+    focused(1);
+    // On a client without one it changes the session's view, which is only that client's here.
+    bar.send(b"\x02T");
+    bar.wait_for("the tab bar in the first row", |screen| {
+        row_text(screen, 0).contains("logs") && row_text(screen, 1).starts_with('┌')
+    });
+    bar.click(60, 11);
+    focused(2);
+    assert!(!bare.screen_text().contains("logs"));
+
+    // Without the others, the bare client gets the whole terminal.
+    drop(bar);
+    drop(sidebar);
+    let layout = wait_for_layout(&runtime, &config, &session, "the full area", |layout| {
+        layout["area"]["width"] == 100 && layout["area"]["height"] == 30
+    });
+    assert_eq!(layout["area"]["x"], 0);
+}
+
+/// The TUI's own ways to rename and move a tab report the same events as automation does.
+#[test]
+fn keys_rename_and_move_tabs() {
+    let directory = temporary_runtime("vvmk-");
+    let runtime = directory.path().to_path_buf();
+    let config = write_echo_session(&runtime, "");
+    let session = unique("keys");
+    create_detached(&runtime, &config, &session);
+    let _guard = SessionGuard {
+        runtime: runtime.clone(),
+        name: session.clone(),
+    };
+    json(message(&runtime, &config, &session, &["new-tab"]));
+    let tab_ids = || {
+        layout(&runtime, &config, &session)["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tab| tab["tab_id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = tab_ids();
+    let mut client = Client::attach(&runtime, &session, 90, 20, "", &[]);
+    client.wait_for_text("READY");
+
+    client.send(b"\x02,");
+    client.wait_for_text("rename tab");
+    client.send(b"typed\r");
+    client.wait_for_text("typed");
+    let mut events = common::vvmux_command(&runtime)
+        .args(["msg", "-t", &session, "subscribe", "--after", "0"])
+        .args(["--name", "tab.renamed"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = events.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let _ = sender.send(std::io::BufReader::new(stdout).lines().next());
+    });
+    let line = receiver.recv_timeout(Duration::from_secs(20));
+    let _ = events.kill();
+    let _ = events.wait();
+    let event: Value = serde_json::from_str(&line.unwrap().unwrap().unwrap()).unwrap();
+    assert_eq!(event["payload"]["tab_name"], "typed", "{event}");
+
+    let swapped = [before[1], before[0]];
+    for (keys, expected) in [
+        (b"\x02<", &swapped[..]),
+        (b"\x02>", before.as_slice()),
+        // Past the end it wraps around.
+        (b"\x02>", &swapped[..]),
+    ] {
+        client.send(keys);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while tab_ids() != expected {
+            assert!(
+                Instant::now() < deadline,
+                "{keys:?} did not lead to {expected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
 /// An in-process outer Vivid presenter standing in for one client's Vivido window.
 struct OuterWindow {
     host: VirtualVivid,
@@ -642,6 +922,16 @@ impl OuterWindow {
 
     fn tracks(&self) -> usize {
         self.host.pane_media_summary(Self::PANE).tracks.len()
+    }
+
+    /// The cell where the pane's one picture starts, once there is exactly one.
+    fn picture_cell(&self) -> Option<(i64, i64)> {
+        const CELL: i64 = 1 << 32;
+        let layers = self.host.capture_pane(Self::PANE, 0).layers;
+        let [layer] = layers.as_slice() else {
+            return None;
+        };
+        Some((layer.x / CELL, layer.y / CELL))
     }
 
     fn raster_colors(&self) -> Vec<u8> {
@@ -1111,6 +1401,81 @@ fn retained_images_reach_all_clients_across_claim_and_detach() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A picture stays on its pane when clients put their tab lists in different places.
+#[test]
+fn a_shared_picture_follows_each_clients_own_tab_list() {
+    let directory = temporary_runtime("vvmp-");
+    let runtime = directory.path().to_path_buf();
+    let config = runtime.join("config.toml");
+    fs::write(
+        &config,
+        "[general]\nshell = \"/bin/sh\"\nrender_interval_ms = 1\nwindow_size = \"smallest\"\n",
+    )
+    .unwrap();
+    let session = unique("placed");
+    create_detached(&runtime, &config, &session);
+    let _guard = SessionGuard {
+        runtime: runtime.clone(),
+        name: session.clone(),
+    };
+    let presenting = OuterWindow::start(100, 30);
+    let sharing = OuterWindow::start(100, 30);
+    let presenter = Client::attach(&runtime, &session, 100, 30, "", &presenting.environment);
+    wait_for_clients(&runtime, &config, &session, "the presenter", |listing| {
+        !listing["presenter_client_id"].is_null()
+    });
+    let viewer = Client::attach(
+        &runtime,
+        &session,
+        100,
+        30,
+        "--tab-view left",
+        &sharing.environment,
+    );
+    wait_for_layout(&runtime, &config, &session, "the shared area", |layout| {
+        layout["area"]["width"] == 76 && layout["area"]["x"] == 0
+    });
+
+    let executable = std::env::current_exe().unwrap();
+    let program = format!("'{}'", executable.to_str().unwrap().replace('\'', r"'\''"));
+    let command = format!(
+        "{IMAGE_PRODUCER_ENV}=1 {program} --exact multi_client::image_producer_child --ignored --nocapture"
+    );
+    json(message(
+        &runtime,
+        &config,
+        &session,
+        &["run", &command, "--hold", "--pane-id", "1"],
+    ));
+    // How many columns right of the presenter's picture the viewer's is.
+    let apart = |expected: (i64, i64), what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let cells = (presenting.picture_cell(), sharing.picture_cell());
+            if let (Some(left), Some(right)) = cells
+                && (right.0 - left.0, right.1 - left.1) == expected
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what}: {cells:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    apart((24, 0), "the viewer's sidebar did not move its picture");
+    // The panes keep their size here, so only the viewer's own placement changes.
+    viewer.send(b"\x02T");
+    apart(
+        (0, 0),
+        "the picture did not follow the sidebar to the right",
+    );
+    // The presenter follows the session's view: its bar moves to the top, and its panes down.
+    presenter.send(b"\x02T");
+    apart(
+        (0, -1),
+        "the presenter's picture did not follow its tab bar",
+    );
 }
 
 #[test]

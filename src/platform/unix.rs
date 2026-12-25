@@ -237,7 +237,7 @@ impl DaemonLauncher {
     pub fn launch(
         name: &str,
         config_path: Option<&Path>,
-        layout_path: Option<&Path>,
+        layout: Option<&crate::layout_file::StartupLayout>,
     ) -> io::Result<()> {
         let executable = std::env::current_exe()?;
         let (readiness, writer) = readiness_pipe()?;
@@ -247,8 +247,8 @@ impl DaemonLauncher {
         if let Some(path) = config_path {
             command.arg("--config").arg(path);
         }
-        if let Some(path) = layout_path {
-            command.arg("--layout").arg(path);
+        if let Some(layout) = layout {
+            command.arg(layout.flag()).arg(layout.path());
         }
         command.args(crate::logging::server_args());
         command

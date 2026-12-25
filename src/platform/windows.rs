@@ -867,7 +867,7 @@ impl DaemonLauncher {
     pub fn launch(
         name: &str,
         config_path: Option<&std::path::Path>,
-        layout_path: Option<&std::path::Path>,
+        layout: Option<&crate::layout_file::StartupLayout>,
     ) -> io::Result<()> {
         let executable = std::env::current_exe()?;
         let (ready_reader, ready_writer) = inheritable_pipe()?;
@@ -883,9 +883,11 @@ impl DaemonLauncher {
             command_line.push_str(" --config ");
             command_line.push_str(&quote_windows(&path.to_string_lossy()));
         }
-        if let Some(path) = layout_path {
-            command_line.push_str(" --layout ");
-            command_line.push_str(&quote_windows(&path.to_string_lossy()));
+        if let Some(layout) = layout {
+            command_line.push(' ');
+            command_line.push_str(layout.flag());
+            command_line.push(' ');
+            command_line.push_str(&quote_windows(&layout.path().to_string_lossy()));
         }
         for argument in crate::logging::server_args() {
             command_line.push(' ');

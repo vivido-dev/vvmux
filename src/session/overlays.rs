@@ -481,7 +481,8 @@ impl SessionActor {
         self.activate_tab_navigator();
     }
 
-    pub(super) fn sidebar_mouse(&mut self, mouse: MouseEvent, sidebar: Rect) {
+    /// Handle a pointer event on a sidebar whose text starts at column `text_x`.
+    pub(super) fn sidebar_mouse(&mut self, mouse: MouseEvent, text_x: u16) {
         if mouse.kind == MouseKind::Wheel {
             // Clamped against the tree's height on the next draw.
             self.sidebar_scroll = if mouse.button == 0 {
@@ -502,11 +503,6 @@ impl SessionActor {
             .map(|(_, line)| line.clone())
         else {
             return;
-        };
-        let text_x = if self.tab_view == TabView::Left {
-            sidebar.x
-        } else {
-            sidebar.x + 1
         };
         // The `+`/`-` marker is the line's first cell.
         if let Some(tab_id) = line.toggle.filter(|_| mouse.x == text_x) {
@@ -572,18 +568,20 @@ impl SessionActor {
             .collect()
     }
 
-    /// Draw the sidebar tree, leaving the bottom row to `message` when there is one.
+    /// Draw the sidebar tree on the side `view` names, leaving the bottom row to `message` when
+    /// there is one.
     pub(super) fn draw_sidebar(
         &mut self,
         screen: &mut ScreenBuffer,
+        view: TabView,
         theme: crate::theme::ResolvedTheme,
         message: Option<&str>,
     ) {
         self.sidebar_targets.clear();
         let (columns, rows) = (screen.columns, screen.rows);
         let (Some(text_rect), Some(separator)) = (
-            self.tab_view.sidebar_text_rect(columns, rows),
-            self.tab_view.separator_column(columns, rows),
+            view.sidebar_text_rect(columns, rows),
+            view.separator_column(columns, rows),
         ) else {
             return;
         };
@@ -1046,11 +1044,8 @@ impl SessionActor {
             LineEditInput::Commit => {
                 let name = rename.value.trim();
                 let next = (!name.is_empty()).then(|| name.to_owned());
-                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == rename.tab_id)
-                    && tab.name != next
-                {
-                    tab.name = next;
-                    self.session_sequence = self.session_sequence.wrapping_add(1);
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == rename.tab_id) {
+                    self.set_tab_name(index, next);
                 }
                 self.force_full = true;
                 self.schedule_render();

@@ -40,7 +40,9 @@ pub const MAGIC: &[u8; 4] = b"VVMX";
 /// terminal reset/respawn, and the physical-row limit for text waits.
 /// Version 29 carries attachment-scoped file offers and receiver-paced file chunks.
 /// Version 30 scopes typed input to the attachment's current pane route.
-pub const VERSION: u16 = 30;
+/// Version 31 adds tab moves, a tab view of one client's own, and the record that ends an event
+/// subscription.
+pub const VERSION: u16 = 31;
 /// Raised when a peer's preface carries a different [`VERSION`].
 ///
 /// A session server outlives the binary that spawned it, so rebuilding across a version bump
@@ -556,6 +558,12 @@ pub enum AutomationMethod {
     ResetTabTitle {
         tab: TabSelector,
     },
+    /// Move a tab to another place in the tab order, leaving the active tab active.
+    MoveTab {
+        tab: TabSelector,
+        /// Where the tab ends up, as its zero-based `display_index`.
+        index: usize,
+    },
     /// Close a tab and every pane in it.
     CloseTab {
         tab: TabSelector,
@@ -960,6 +968,7 @@ pub const METHOD_CAPABILITIES: &[MethodCapability] = {
         capability("pane_rename", Layout),
         capability("rename_tab", Layout),
         capability("reset_tab_title", Layout),
+        capability("move_tab", Layout),
         capability("move_pane", Layout),
         capability("resize_pane", Layout),
         capability("select_tab", Layout),
@@ -1018,6 +1027,7 @@ impl AutomationMethod {
             Self::NewTab { .. } => "new_tab",
             Self::RenameTab { .. } => "rename_tab",
             Self::ResetTabTitle { .. } => "reset_tab_title",
+            Self::MoveTab { .. } => "move_tab",
             Self::CloseTab { .. } => "close_tab",
             Self::Record(_) => "record",
             Self::Lease(_) => "lease",
@@ -1084,8 +1094,8 @@ pub struct EventFilter {
 }
 
 impl EventFilter {
-    /// Most event names one filter may list.
-    pub const MAX_NAMES: usize = 16;
+    /// Most event names one filter may list; leaves room for every published event kind.
+    pub const MAX_NAMES: usize = 32;
     /// Longest event name a filter may list, in bytes.
     pub const MAX_NAME_BYTES: usize = 64;
 
@@ -1207,6 +1217,16 @@ pub enum PluginEventEnvelope {
     },
 }
 
+/// Why the server ended an event subscription.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionEnd {
+    /// The session closed, on request or because its last pane did.
+    SessionEnded,
+    /// A configuration reload turned plugins off, and the subscription needed them.
+    PluginsDisabled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct AutomationError {
     pub code: String,
@@ -1324,6 +1344,10 @@ pub enum Action {
     NextTab,
     PreviousTab,
     SelectTab(usize),
+    /// Move the active tab one place earlier, wrapping to the end.
+    MoveTabPrevious,
+    /// Move the active tab one place later, wrapping to the start.
+    MoveTabNext,
     ToggleTabNavigator,
     BeginRenameTab,
     BeginClosePaneConfirmation,
@@ -1499,6 +1523,8 @@ pub enum ClientMessage {
         media: MediaRequest,
         /// Watch without typing: input, mouse, and actions from this client are ignored.
         read_only: bool,
+        /// Where this client alone draws the tab list. Absent follows the session's view.
+        tab_view: Option<crate::tab_view::TabView>,
     },
     /// Make this client the session's media presenter, demoting whichever client holds the role.
     ClaimMedia,
@@ -1788,6 +1814,14 @@ pub enum ServerMessage {
         subscription_id: String,
         envelope: Box<PluginEventEnvelope>,
     },
+    /// The last record of a subscription the server ends deliberately.
+    ///
+    /// A stream that stops without one was cut off: the server died, or the subscriber fell too
+    /// far behind to be told.
+    SubscriptionEnded {
+        subscription_id: String,
+        reason: SubscriptionEnd,
+    },
     /// Kitty keyboard flags requested by the focused pane. The native client applies these to
     /// its host terminal so key encodings survive a nested terminal boundary.
     InputMode {
@@ -1815,6 +1849,8 @@ pub struct RecordWriter {
     failed: bool,
     cancel: ConnectionCancel,
     stream: Box<dyn Write + Send>,
+    /// Bytes still waiting in the outbound queue, once queued output is enabled.
+    queued: Option<outbound::QueuedBytes>,
     next_sequence: u64,
     maximum_body: u32,
     counters: Arc<IpcCounters>,
@@ -1851,6 +1887,7 @@ pub fn establish(
             failed: false,
             cancel: cancel.clone(),
             stream: stream.writer,
+            queued: None,
             next_sequence: 0,
             maximum_body: maximum,
             counters,
@@ -1953,6 +1990,7 @@ impl RecordWriter {
         let stream = std::mem::replace(&mut self.stream, Box::new(io::sink()));
         match outbound::Outbound::start(stream, self.cancel.clone()) {
             Ok(output) => {
+                self.queued = Some(output.queued());
                 self.stream = Box::new(output);
                 Ok(())
             }
@@ -1962,6 +2000,15 @@ impl RecordWriter {
                 Err(error)
             }
         }
+    }
+
+    /// Whether every record accepted so far has reached the transport or can no longer do so.
+    pub(crate) fn is_drained(&self) -> bool {
+        self.failed
+            || self
+                .queued
+                .as_ref()
+                .is_none_or(outbound::QueuedBytes::is_empty)
     }
 
     pub fn send_client(&mut self, message: &ClientMessage) -> io::Result<()> {
@@ -2131,6 +2178,7 @@ pub(crate) fn test_shared_writer(stream: Box<dyn Write + Send>) -> SharedWriter 
         failed: false,
         cancel: ConnectionCancel::inert(),
         stream,
+        queued: None,
         next_sequence: 0,
         maximum_body: CONTROL_MAX_BODY,
         counters: IpcCounters::shared(),
@@ -2640,6 +2688,7 @@ mod tests {
             failed: false,
             cancel: ConnectionCancel::inert(),
             stream: Box::new(output.clone()),
+            queued: None,
             next_sequence: 0,
             maximum_body: CONTROL_MAX_BODY,
             counters: Arc::clone(counters),
@@ -2900,6 +2949,7 @@ mod tests {
             failed: false,
             cancel: ConnectionCancel::inert(),
             stream: Box::new(output.clone()),
+            queued: None,
             next_sequence: 0,
             maximum_body: CONTROL_MAX_BODY,
             counters: IpcCounters::shared(),

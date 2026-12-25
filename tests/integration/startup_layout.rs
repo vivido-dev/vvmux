@@ -908,6 +908,76 @@ fn an_unusable_snapshot_starts_a_fresh_session_instead_of_failing() {
     }
 }
 
+#[test]
+fn stale_attach_and_kill_cannot_reach_a_replacement_server() {
+    let fixture = Fixture::new("replaced");
+    let unrelated = Fixture::new("independent");
+    assert_success(&unrelated.start_without_layout());
+    let other = json(unrelated.msg(&["layout"]));
+    assert_success(&fixture.start_without_layout());
+    let old = json(fixture.msg(&["layout"]));
+    fixture.kill();
+    assert_success(&fixture.start_without_layout());
+    let current = json(fixture.msg(&["layout"]));
+    assert_ne!(old["session_instance"], current["session_instance"]);
+    assert_eq!(
+        current["tabs"][0]["focused_pane_id"],
+        other["tabs"][0]["focused_pane_id"]
+    );
+    let invoke = |action: &str, instance: &Value| {
+        common::vvmux_command(fixture.runtime.path())
+            .args([
+                action,
+                "-t",
+                &fixture.name,
+                "--expect-instance",
+                instance.as_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+    };
+    for action in ["attach", "kill-session"] {
+        let error = invoke(action, &old["session_instance"]);
+        assert!(!error.status.success());
+        assert!(
+            String::from_utf8_lossy(&error.stderr).contains("session_instance_changed"),
+            "{error:?}"
+        );
+        assert_eq!(
+            json(fixture.msg(&["layout"]))["session_instance"],
+            current["session_instance"]
+        );
+    }
+    assert_success(&invoke("kill-session", &current["session_instance"]));
+    assert_success(&unrelated.msg(&["rename-tab", "--name", "alive"]));
+    assert_eq!(unrelated.tabs()[0]["name"], "alive");
+}
+
+#[test]
+fn a_snapshot_outranks_both_implicit_layouts() {
+    for source in ["startup", "default"] {
+        let fixture = Fixture::new(source);
+        assert_success(&fixture.start_without_layout());
+        assert_success(&fixture.msg(&["rename-tab", "--name", "remembered"]));
+        let path = PathBuf::from(json(fixture.msg(&["snapshot"]))["path"].as_str().unwrap());
+        fixture.kill();
+        assert!(path.exists());
+        let template = "[[tabs]]\nname='implicit'\n[tabs.layout]\npane='only'\n";
+        if source == "startup" {
+            fixture.write_startup_layout(template);
+        } else {
+            fixture.write_named_layout("template", template);
+            fixture.set_default_layout("template");
+        }
+        assert_success(&fixture.start_without_layout());
+        assert_eq!(fixture.tabs()[0]["name"], "remembered", "{source}");
+        assert_eq!(
+            json(fixture.msg(&["snapshot"]))["restored_from_snapshot"],
+            true
+        );
+    }
+}
+
 /// An explicit `--layout` is a request, and a request outranks whatever the session used to be.
 #[test]
 fn an_explicit_layout_outranks_a_snapshot() {
@@ -1401,6 +1471,66 @@ fn a_pane_name_is_unique_and_releasable() {
     assert_eq!(
         json(fixture.msg(&["inspect", "--pane-name", "editor"]))["pane"]["pane_id"],
         2
+    );
+}
+
+/// The mesh watcher lives as long as the server, so it must not start while a pane is starting.
+///
+/// macOS cannot create a close-on-exec pipe in one step. A watcher forked between the two steps
+/// kept the pipe that reports whether the pane's program started, and the server waited on it for
+/// good.
+#[test]
+fn the_mesh_watcher_starts_after_the_first_pane() {
+    let fixture = Fixture::new("mesh-watcher");
+    let watcher = fixture.runtime.path().join("watcher");
+    let seen = fixture.runtime.path().join("seen");
+    // Its own process ID, then the ID and command of each of the server's children.
+    fs::write(
+        &watcher,
+        format!(
+            "#!/bin/sh\n{{ echo $$; ps -A -o ppid= -o pid= -o command= \\\n\
+             | awk -v server=$PPID '$1 == server {{ print $2, $3, $4 }}'; }} > {seen}.new\n\
+             mv {seen}.new {seen}\n",
+            seen = seen.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&watcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let started = common::vvmux_command(fixture.runtime.path())
+        .env_remove("AGENT_MESH_WATCH")
+        .env("AGENT_MESH_BIN", &watcher)
+        .arg("--config")
+        .arg(&fixture.config)
+        .args(["new", "--session", &fixture.name, "--detached"])
+        .output()
+        .unwrap();
+    assert_success(&started);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !seen.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the watcher never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let seen = fs::read_to_string(&seen).unwrap();
+    let mut lines = seen.lines();
+    let watcher: u32 = lines.next().unwrap().trim().parse().unwrap();
+    let shell = fixture.runtime.path().join("sh");
+    let pane: u32 = lines
+        .find(|line| line.contains(shell.to_str().unwrap()))
+        .unwrap_or_else(|| panic!("the first pane is not a child of the server:\n{seen}"))
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Process IDs are handed out in order, so they tell which started first. A large step back is
+    // the counter starting over, not the order.
+    assert!(
+        watcher > pane || pane - watcher > 10_000,
+        "the watcher ({watcher}) started before the first pane ({pane})"
     );
 }
 

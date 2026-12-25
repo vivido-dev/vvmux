@@ -40,7 +40,7 @@ also appear in their NDJSON step records. Read the server's codes from `msg capa
 `vvmux msg` opens the named session's private VVMX control endpoint. On Unix the runtime directory
 is owner-only, the socket has mode 0600, and both ends check the connected peer's UID. Windows
 uses a per-user named pipe. For the methods and row-scoped waits below, the native client and
-server use private VVMX version 30. Restart an older session server after upgrading. The 12-byte
+server use private VVMX version 31. Restart an older session server after upgrading. The 12-byte
 preface carries the wire version, channel kind and maximum
 record size. Each record has a 16-byte big-endian header with a sequence, type, flags and body
 length. Control bodies are capped at 1 MiB and bulk bodies at 64 MiB. Automation replies can span
@@ -117,7 +117,11 @@ vvmux msg pane-rename --pane-id 3 --clear
 vvmux msg agent-rename --pane-id 3 --name reviewer
 vvmux msg rename-tab --tab-id 2 --name build
 vvmux msg reset-tab-title --tab-id 2
+vvmux msg move-tab --tab-id 2 --index 0
 ```
+
+`move-tab` puts a tab at a zero-based `display_index` and leaves the active tab active; without
+`--tab-id` or `--tab-name` it moves the active one. An index past the last tab is `invalid_params`.
 
 Names are unique per session (`pane_name_taken`, `agent_alias_taken`). A pane name is written into
 the session snapshot and survives a server restart, which pane IDs do not. An agent name belongs to
@@ -371,11 +375,24 @@ vvmux msg record stop
 vvmux replay recording.vvmux
 ```
 
+Use `vvmux msg subscribe --ready` to get an initial `ready` record containing `session_instance`
+and `latest_sequence` before replay or live events. Only resume with `--after` for the same
+instance and from the last event processed. For `attach` and `kill-session`, pass
+`--expect-instance ID` with the `session_instance` from `msg layout` to reject a reused name.
+
 Get the complete event list with `vvmux msg capabilities | jq -r '.event_kinds[]'`. A filtered
 subscription still reports gaps when journal entries have been evicted. See `msg subscribe --help`.
 
+A stream that the session ends closes with `{"type":"end","reason":"session_ended"}` and exit 0.
+Without that record it was cut off, and the exit status is 1: resume with `--after` and the last
+`sequence` you read.
+
 | Event | Payload fields |
 |---|---|
+| `tab.renamed` | `tab_id`, `tab_name`, `previous_tab_name`; a name is null when the tab has none |
+| `pane.renamed` | `pane_id`, `pane_name`, `previous_pane_name` |
+| `agent.renamed` | `pane_id`, `alias`, `previous_alias` |
+| `layout.changed` | `layout_revision`, the `layout_sequence` that `msg layout` now reports; changes close together arrive as one |
 | `pane.output` | `pane_id`, `from_offset`, exclusive `output_offset`, and `base64` for up to 64 KiB of raw PTY output |
 | `pane.title_changed` | `pane_id` and the new `title` or null |
 | `pane.directory_changed` | `pane_id` and the `uri` from a shell OSC 7 directory report |
