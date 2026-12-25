@@ -1032,11 +1032,6 @@ impl Handler for Terminal {
         self.line_feed();
     }
 
-    fn newline(&mut self) {
-        self.line_feed();
-        self.cursor_col = 0;
-    }
-
     fn backspace(&mut self) {
         self.cursor_col = self.cursor_col.saturating_sub(1);
     }
@@ -1270,7 +1265,6 @@ impl Handler for Terminal {
             }
             Attr::Bold => self.template.bold = true,
             Attr::Dim => self.template.dim = true,
-            Attr::CancelBold => self.template.bold = false,
             Attr::CancelBoldDim => {
                 self.template.bold = false;
                 self.template.dim = false;
@@ -1800,6 +1794,19 @@ mod tests {
                 .flatten()
                 .any(|cell| cell.wide_continuation)
         );
+    }
+
+    #[test]
+    fn line_controls_keep_the_column() {
+        let input = b"a\nb\x0bc\x0cd";
+        for split in 0..=input.len() {
+            let mut terminal = Terminal::new(4, 5, 0);
+            terminal.feed(&input[..split]);
+            terminal.feed(&input[split..]);
+            for (index, expected) in ['a', 'b', 'c', 'd'].into_iter().enumerate() {
+                assert_eq!(terminal.cells()[index][index].ch, expected, "split={split}");
+            }
+        }
     }
 
     #[test]
