@@ -963,6 +963,11 @@ What the engine guarantees:
   unchanged. Claude's `settings.json` is reparsed and rewritten as JSON, so comments are not
   retained.
 - Codex keeps `[features] hooks = true` after uninstall, matching Codex's global feature semantics.
+- Codex runs hooks in a background server that all its windows share, and which cannot tell their
+  panes apart. Start it with `codex --no-daemon` to let vvmux know the conversation in a pane. To
+  make that the default, set `daemon_auto_start = false` under `[features]` in Codex's
+  `config.toml` and run `codex app-server daemon stop` once; a server that is already running is
+  used regardless of the setting.
 - Hermes plugin files install safely, but its YAML is not edited: the install prints the exact
   `plugins.enabled` stanza to add by hand.
 - Claude and Codex shell hooks require `python3`.
