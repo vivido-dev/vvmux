@@ -274,7 +274,8 @@ enum Command {
     },
     #[command(name = "__server", hide = true)]
     Server {
-        #[arg(long)]
+        // Session names may start with a hyphen, and the launcher passes them as they are.
+        #[arg(long, allow_hyphen_values = true)]
         session: String,
         #[arg(long)]
         layout: Option<PathBuf>,

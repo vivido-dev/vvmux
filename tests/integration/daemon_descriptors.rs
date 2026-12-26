@@ -77,3 +77,33 @@ fn a_detached_server_does_not_inherit_its_launchers_descriptors() {
         "the detached server kept an inherited descriptor open: {reached_eof:?}"
     );
 }
+
+/// The launcher hands the name to its own server on a command line, where the hyphen that the name
+/// rule allows first would otherwise read as an option.
+#[test]
+fn a_session_name_may_start_with_a_hyphen() {
+    let directory = tempfile::Builder::new()
+        .prefix("vvfd-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |arguments: &[&str]| {
+        common::vvmux_command(directory.path())
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+
+    let created = run(&["new", "-d", "--session=-docs"]);
+    let listed = run(&["list", "--json"]);
+    let killed = run(&["kill-session", "--target=-docs"]);
+
+    assert!(
+        created.status.success(),
+        "new failed: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["sessions"][0]["name"], "-docs");
+    assert!(killed.status.success());
+}
