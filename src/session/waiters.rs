@@ -1009,7 +1009,7 @@ impl SessionActor {
                                 // Absent when the shell reported a boundary but no status, which
                                 // is a different answer from "it exited zero".
                                 "exit_code": shell.exit_code,
-                                "cwd": pane_cwd(pane.child_pid),
+                                "cwd": pane_cwd(pane.child_pid).map(|path| path.display().to_string()),
                                 "started_screen_sequence": started_screen,
                                 "completed_screen_sequence": pane.screen_sequence,
                                 "output_offset": pane.transcript.offset,

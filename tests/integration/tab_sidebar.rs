@@ -4,7 +4,8 @@
 //!
 //! Proves the sidebar takes columns instead of a row, that a multi-pane tab's `+` expands it into
 //! its named panes, that clicking a pane switches to its tab and focuses it, that clicking a tab
-//! switches to it, and that `C-b T` moves the sidebar to the other side.
+//! switches to it, and that `C-b T` moves the sidebar to the other side. Also proves that a pane
+//! whose title was blanked is labeled with its current directory's name, here and on its frame.
 
 use crate::common;
 
@@ -88,11 +89,23 @@ fn sidebar_expands_tabs_and_clicks_select_tabs_and_panes() {
         .unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let runtime = directory.path().to_path_buf();
-    // The fixture never enables mouse reporting, so every click belongs to vvmux.
+    // The fixture never enables mouse reporting, so every click belongs to vvmux. Pane 2 changes
+    // directory and then blanks the title it set.
+    let project = directory.path().join("blank-titled");
+    fs::create_dir(&project).unwrap();
     let shell = directory.path().join("fixture-shell");
     fs::write(
         &shell,
-        b"#!/bin/sh\nprintf 'READY pane=%s\\n' \"$VVMUX_PANE_ID\"\nexec cat >/dev/null\n",
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$VVMUX_PANE_ID\" = 2 ]; then\n\
+             cd '{}'\n\
+             printf '\\033]0;busy\\007\\033]0;\\007'\n\
+             fi\n\
+             printf 'READY pane=%s\\n' \"$VVMUX_PANE_ID\"\n\
+             exec cat >/dev/null\n",
+            project.display()
+        ),
     )
     .unwrap();
     fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
@@ -189,6 +202,7 @@ fn sidebar_expands_tabs_and_clicks_select_tabs_and_panes() {
         &["pane-rename", "--pane-id", "1", "--name", "editor"],
     );
     msg(&runtime, &session, &["new-tab", "--name", "logs"]);
+    wait_for_text(&runtime, &session, 2, "READY pane=2");
     wait_for_text(&runtime, &session, 3, "READY pane=3");
     msg(&runtime, &session, &["focus", "--pane-id", "3"]);
     let tab_ids: Vec<u64> = layout_now(&runtime, &session)["tabs"]
@@ -216,6 +230,10 @@ fn sidebar_expands_tabs_and_clicks_select_tabs_and_panes() {
         client.wait_for(mark, b"editor", Duration::from_secs(15)),
         "expanding the tab never listed its named pane"
     );
+    assert!(
+        client.wait_for(mark, b"blank-titled", Duration::from_secs(15)),
+        "the pane with a blank title was not listed by its directory name"
+    );
     assert_eq!(
         layout_now(&runtime, &session)["active_tab_id"],
         tab_ids[1],
@@ -242,6 +260,15 @@ fn sidebar_expands_tabs_and_clicks_select_tabs_and_panes() {
     wait_until(&runtime, &session, "the hidden tab list", |layout| {
         layout["area"]["width"] == 100 && layout["area"]["height"] == 30
     });
+
+    // With no sidebar on screen, only the pane's own frame can show the label.
+    client.drain_for(Duration::from_millis(500));
+    let mark = client.transcript.len();
+    msg(&runtime, &session, &["focus", "--pane-id", "2"]);
+    assert!(
+        client.wait_for(mark, b"blank-titled", Duration::from_secs(15)),
+        "the frame of the pane with a blank title did not show its directory name"
+    );
 
     drop(guard);
     control.terminate_blocking();

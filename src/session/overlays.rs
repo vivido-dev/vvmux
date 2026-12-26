@@ -60,9 +60,8 @@ impl SessionActor {
                     // than whatever the program last set as the terminal title.
                     title: metadata.title().map_or_else(
                         || {
-                            pane.terminal
-                                .title()
-                                .map_or_else(|| format!("pane {pane_id}"), ToOwned::to_owned)
+                            pane.title_label()
+                                .unwrap_or_else(|| format!("pane {pane_id}"))
                         },
                         ToOwned::to_owned,
                     ),
@@ -531,8 +530,8 @@ impl SessionActor {
             .unwrap_or_else(|| self.active_tab().is_some_and(|active| active.id == tab_id))
     }
 
-    /// The tabs as the sidebar lists them. A pane is labeled by its name, then its terminal title,
-    /// then its ID; a tab by its name, or only its number.
+    /// The tabs as the sidebar lists them. A pane is labeled by its name, then its terminal title
+    /// (its directory name if that is blank), then its ID; a tab by its name, or only its number.
     pub(super) fn sidebar_tabs(&self) -> Vec<SidebarTab> {
         self.tabs
             .iter()
@@ -547,7 +546,7 @@ impl SessionActor {
                             .name
                             .as_ref()
                             .map(|name| single_line(name.as_str()))
-                            .or_else(|| pane.terminal.title().map(single_line))
+                            .or_else(|| pane.title_label().map(|title| single_line(&title)))
                             .filter(|label| !label.trim().is_empty())
                             .unwrap_or_else(|| format!("pane {pane_id}"));
                         Some(SidebarPane {

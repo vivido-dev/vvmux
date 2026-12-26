@@ -1113,9 +1113,9 @@ fn shell_command_returns_a_real_exit_status_and_refuses_a_shell_that_reports_non
         );
         // The status comes from the shell, so it is the command's own, not a guess from output.
         assert!(result["command_id"].as_u64().unwrap() > 0);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(result["cwd"].is_string(), "{result}");
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         assert!(result["cwd"].is_null(), "{result}");
     }
 

@@ -1211,7 +1211,8 @@ keeps a view of its own, and `Ctrl-b T` in it cycles nothing else. The bottom an
 numbered bar. The left and right views are a sidebar of up to 24 columns, never more than a third
 of the host, that lists each tab by number and name as a rootless tree: a tab with more than one
 pane has a `+` marker, and clicking it lists the tab's tiled and floating panes by name, falling
-back to the terminal title and then the pane ID (`-` collapses it again). The active tab is
+back to the terminal title and then the pane ID (`-` collapses it again). When a program sets a
+blank title, the pane is labeled with the name of its current directory instead. The active tab is
 highlighted and starts expanded. Clicking a tab switches to it; clicking a pane switches to its tab
 and focuses it. The mouse wheel scrolls a sidebar taller than the host. Prompts and notices use the
 sidebar's bottom row. The hidden view gives the panes the whole host and shows a prompt over the

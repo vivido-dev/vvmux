@@ -2429,3 +2429,16 @@ fn mouse_wire_timing_bounds_are_checked_before_deadline_arithmetic() {
         assert_eq!(validate_automation_method(&method).is_ok(), valid);
     }
 }
+
+#[test]
+fn a_blank_title_is_labeled_with_the_directory_name() {
+    let label = |title, directory: &str| title_label(title, || PathBuf::from(directory));
+    assert_eq!(label(Some("vim"), "/work/api").as_deref(), Some("vim"));
+    assert_eq!(label(Some(""), "/work/api").as_deref(), Some("api"));
+    assert_eq!(label(Some(" \u{9c} "), "/work/api").as_deref(), Some("api"));
+    // The root has no name of its own, and must not leave the label blank.
+    #[cfg(unix)]
+    assert_eq!(label(Some(""), "/").as_deref(), Some("/"));
+    // A pane that never set a title keeps its `pane N` label.
+    assert_eq!(label(None, "/work/api"), None);
+}

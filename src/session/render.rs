@@ -246,9 +246,8 @@ impl SessionActor {
                 };
                 let active = projection.focused;
                 let title = pane
-                    .terminal
-                    .title()
-                    .map_or_else(|| format!("pane {}", pane.id), ToOwned::to_owned);
+                    .title_label()
+                    .unwrap_or_else(|| format!("pane {}", pane.id));
                 let copy_suffix = pane
                     .copy
                     .as_ref()
@@ -417,8 +416,8 @@ impl SessionActor {
                 let title = self
                     .panes
                     .get(id)
-                    .and_then(|pane| pane.terminal.title())
-                    .unwrap_or("");
+                    .and_then(Pane::title_label)
+                    .unwrap_or_default();
                 let prefix = format!(" [collapsed {id}] ");
                 for ch in prefix
                     .chars()

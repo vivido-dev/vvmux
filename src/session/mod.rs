@@ -946,6 +946,20 @@ struct Pane {
     spawn: PaneSpawn,
 }
 
+impl Pane {
+    /// The pane's terminal title for display, with its directory name standing in for a blank one.
+    fn title_label(&self) -> Option<String> {
+        title_label(self.terminal.title(), || {
+            // An exited process has no directory, and its ID may already belong to another one.
+            self.exit_status
+                .is_none()
+                .then(|| pane_cwd(self.child_pid))
+                .flatten()
+                .unwrap_or_else(|| self.spawn_cwd.clone())
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ScreenChange {
     sequence: u64,
@@ -3432,16 +3446,65 @@ impl From<&Cell> for StyleKey {
 /// escape sequence is required to change directory, so the only authority is the kernel. Absent
 /// where that is not readable, which a caller must treat as "unknown" rather than "unchanged".
 #[cfg(target_os = "linux")]
-fn pane_cwd(child_pid: u32) -> Option<String> {
+fn pane_cwd(child_pid: u32) -> Option<PathBuf> {
     (child_pid != 0)
         .then(|| std::fs::read_link(format!("/proc/{child_pid}/cwd")).ok())
         .flatten()
-        .map(|path| path.display().to_string())
 }
 
-#[cfg(not(target_os = "linux"))]
-fn pane_cwd(_child_pid: u32) -> Option<String> {
+#[cfg(target_os = "macos")]
+fn pane_cwd(child_pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let pid = libc::c_int::try_from(child_pid)
+        .ok()
+        .filter(|pid| *pid != 0)?;
+    // SAFETY: `proc_vnodepathinfo` is plain old data for which all-zero bytes are a valid value.
+    let mut info = unsafe { std::mem::zeroed::<libc::proc_vnodepathinfo>() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: the buffer is the live `info` local, and `size` is its exact size, which is what the
+    // `PROC_PIDVNODEPATHINFO` flavor writes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    let path = info
+        .pvi_cdir
+        .vip_path
+        .as_flattened()
+        .iter()
+        .map(|unit| unit.to_ne_bytes()[0])
+        .take_while(|byte| *byte != 0)
+        .collect::<Vec<_>>();
+    (!path.is_empty()).then(|| PathBuf::from(OsString::from_vec(path)))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn pane_cwd(_child_pid: u32) -> Option<PathBuf> {
     None
+}
+
+/// The text a pane's terminal title contributes to its label, or `None` if it never set one.
+///
+/// A program may set a blank title, and some do so to clear their own on exit. That would leave
+/// the pane with no visible label, so the name of `directory` stands in for it.
+fn title_label(title: Option<&str>, directory: impl FnOnce() -> PathBuf) -> Option<String> {
+    let title = title?;
+    if !single_line(title).trim().is_empty() {
+        return Some(title.to_owned());
+    }
+    let directory = directory();
+    // A root has no final component; its whole path is already its short name.
+    let name = directory.file_name().unwrap_or(directory.as_os_str());
+    Some(single_line(&name.to_string_lossy()))
 }
 
 /// A pane-local mouse position, resolved into the session's own coordinate space.

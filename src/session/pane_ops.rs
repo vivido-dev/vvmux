@@ -588,7 +588,7 @@ impl SessionActor {
             // is the difference between a shell waiting and a job running under it.
             "foreground_job": group.is_some_and(|group| group != pane.child_pid),
             "foreground": foreground,
-            "cwd": pane_cwd(pane.child_pid),
+            "cwd": pane_cwd(pane.child_pid).map(|path| path.display().to_string()),
             "spawn_cwd": pane.spawn_cwd.display().to_string(),
             "exit": pane.exit_status.map(|status| {
                 serde_json::json!({"code": status.code, "signal": status.signal})
