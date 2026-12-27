@@ -21,7 +21,7 @@ fn detach_then_immediate_reattach_repaints_the_session() {
             .as_nanos()
     );
     let marker = format!("VVMUX_REATTACH_{}", std::process::id());
-    let vivid_environment = [
+    let mut environment = [
         "VIVID_ENDPOINT_CONTROL",
         "VIVID_ENDPOINT_REALTIME",
         "VIVID_ENDPOINT_BULK",
@@ -30,23 +30,15 @@ fn detach_then_immediate_reattach_repaints_the_session() {
     .into_iter()
     .filter_map(|name| std::env::var(name).ok().map(|value| (name.into(), value)))
     .collect::<Vec<_>>();
-    let vivid_enabled = vivid_environment
+    let vivid_enabled = environment
         .iter()
         .any(|(name, _)| name == "VIVID_ENDPOINT_CONTROL");
 
     let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
     let directory = tempfile::tempdir().unwrap();
-    let config = directory.path().join("config.toml");
-    // The test waits for cmd's prompt; do not inherit the user's shell or plugin configuration.
-    std::fs::write(
-        &config,
-        format!(
-            "[general]\nshell = {}\n[plugins]\nenabled = false\n",
-            serde_json::to_string(&shell.to_string_lossy()).unwrap()
-        ),
-    )
-    .unwrap();
-    let parts = PtyProcess::spawn(&shell, None, cwd, 100, 30, &vivid_environment).unwrap();
+    environment.extend(crate::common::windows_session_environment(directory.path()));
+    environment.push(("PROMPT".into(), "$P$G".into()));
+    let parts = PtyProcess::spawn_argv(&shell, &["/D", "/Q"], cwd, 100, 30, &environment).unwrap();
     let control = parts.control.clone();
     let mut reader = parts.reader;
     let (sender, receiver) = mpsc::channel();
@@ -69,14 +61,7 @@ fn detach_then_immediate_reattach_repaints_the_session() {
     ));
     parts
         .input
-        .send(
-            format!(
-                "\"{}\" --config \"{}\" new -s {session}\r\n",
-                executable.display(),
-                config.display()
-            )
-            .as_bytes(),
-        )
+        .send(format!("\"{}\" new -s {session}\r", executable.display()).as_bytes())
         .unwrap();
     assert!(
         wait_for_after(
@@ -184,14 +169,7 @@ fn detach_then_immediate_reattach_repaints_the_session() {
     let reattach_start = transcript.len();
     parts
         .input
-        .send(
-            format!(
-                "\"{}\" --config \"{}\" attach -t {session}\r\n",
-                executable.display(),
-                config.display()
-            )
-            .as_bytes(),
-        )
+        .send(format!("\"{}\" attach -t {session}\r", executable.display()).as_bytes())
         .unwrap();
     assert!(wait_for_after(
         &receiver,

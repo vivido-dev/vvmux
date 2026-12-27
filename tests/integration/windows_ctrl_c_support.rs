@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -12,6 +13,61 @@ use vvmux_terminal::{
 };
 
 pub const PROMPT: &str = "VVMUX_CTRL_C_READY>";
+
+pub struct AttachedSession {
+    pub console: Console,
+    directory: tempfile::TempDir,
+}
+
+impl AttachedSession {
+    pub fn start(prefix: &str) -> Self {
+        let directory = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let environment = crate::common::windows_session_environment(directory.path());
+        let console = Console::spawn_with_env(directory.path(), environment.into());
+        let mut session = Self { console, directory };
+        let executable = env!("CARGO_BIN_EXE_vvmux");
+        let command = format!("\"{executable}\" new -s {}\r", session.name());
+        let console = &mut session.console;
+        assert!(
+            console.wait(Duration::from_secs(10), |terminal| {
+                terminal.visible_text(0).contains(PROMPT)
+            }),
+            "no host shell prompt:\n{}",
+            console.text()
+        );
+        console.input.send(command.as_bytes()).unwrap();
+        assert!(
+            console.wait(Duration::from_secs(15), |terminal| {
+                terminal.alternate_screen() && terminal.visible_text(0).contains(PROMPT)
+            }),
+            "session did not reach its pane prompt:\n{}",
+            console.text()
+        );
+        session
+    }
+
+    fn name(&self) -> &str {
+        self.directory.path().file_name().unwrap().to_str().unwrap()
+    }
+
+    pub fn command(&self, action: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vvmux"));
+        command
+            .env("APPDATA", self.directory.path())
+            .args([action, "--target", self.name()]);
+        command
+    }
+
+    pub fn resize(&self, columns: u16, rows: u16) {
+        self.console.control.resize(columns, rows).unwrap();
+    }
+}
+
+impl Drop for AttachedSession {
+    fn drop(&mut self) {
+        let _ = self.command("kill-session").output();
+    }
+}
 
 pub struct Console {
     pub input: PtyInput,

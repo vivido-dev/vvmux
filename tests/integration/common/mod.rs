@@ -57,6 +57,9 @@ pub fn vvmux_command(runtime: &std::path::Path) -> std::process::Command {
     // that tests assert are cleaned up on shutdown.
     command.env("XDG_STATE_HOME", runtime.join("state"));
     command.env("HOME", runtime);
+    // On Windows both startup.toml and installed plugins are resolved under APPDATA.
+    #[cfg(windows)]
+    command.env("APPDATA", runtime);
     command
 }
 
