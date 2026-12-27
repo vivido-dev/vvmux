@@ -12,11 +12,11 @@ follow-up runtime target.
 
 ## Build and install
 
-With rustup, `rust-toolchain.toml` selects Rust 1.97.0 automatically inside this checkout
+With rustup, `rust-toolchain.toml` selects Rust 1.98.1 automatically inside this checkout
 and installs the `wasm32-wasip2` target required by the Component conformance test,
 including when the default toolchain is older. An explicit `RUSTUP_TOOLCHAIN` environment
 variable or rustup directory override can select another compiler; use
-`cargo +1.97.0 build --release` to select the required compiler explicitly.
+`cargo +1.98.1 build --release` to select the required compiler explicitly.
 
 ```sh
 cd vvmux
