@@ -28,17 +28,15 @@ impl Console {
         // prepare_server_process; do the same here so the direct test measures ConPTY alone.
         // SAFETY: a null handler with FALSE only re-enables default Ctrl+C processing.
         unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) };
+        Self::spawn_with_env(cwd, Vec::new())
+    }
+
+    pub fn spawn_with_env(cwd: &Path, mut environment: Vec<(String, String)>) -> Self {
         let shell =
             std::env::var_os("COMSPEC").unwrap_or_else(|| "C:\\Windows\\System32\\cmd.exe".into());
-        let parts = PtyProcess::spawn_argv(
-            &shell,
-            &["/D", "/Q"],
-            cwd,
-            100,
-            30,
-            &[("PROMPT".into(), "VVMUX_CTRL_C_READY$G".into())],
-        )
-        .unwrap();
+        environment.push(("PROMPT".into(), "VVMUX_CTRL_C_READY$G".into()));
+        let parts =
+            PtyProcess::spawn_argv(&shell, &["/D", "/Q"], cwd, 100, 30, &environment).unwrap();
         let mut reader = parts.reader;
         let (sender, receiver) = mpsc::sync_channel(64);
         let thread = std::thread::spawn(move || {

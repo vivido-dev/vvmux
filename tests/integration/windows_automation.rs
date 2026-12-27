@@ -23,18 +23,8 @@ impl SessionGuard {
             .unwrap()
             .to_owned();
 
-        // Even an explicit --config still picks up %APPDATA%\vvmux\startup.toml.
-        // A short-lived startup command can take the session pipe down between requests.
-        let config = directory.path().join("vvmux");
-        fs::create_dir(&config).unwrap();
-        fs::write(
-            config.join("config.toml"),
-            "[general]\nshell = 'cmd.exe'\n[plugins]\nenabled = false\n[session]\nauto_snapshot = false\n",
-        )
-        .unwrap();
         run(Command::new(BINARY)
-            .env("APPDATA", directory.path())
-            .env("AGENT_MESH_WATCH", "off")
+            .envs(crate::common::windows_session_environment(directory.path()))
             .env("PROMPT", "VVMUX_READY$G")
             .args(["new", "--session", &name, "--detached"]));
         Self { name, directory }

@@ -37,27 +37,82 @@ fn short_runtime_directory() -> tempfile::TempDir {
     directory
 }
 
-fn stop_session(runtime: &std::path::Path, name: &str) {
-    let stopped = common::vvmux_command(runtime)
-        .args(["kill-session", "--target", name])
-        .output()
-        .unwrap();
-    assert!(
-        stopped.status.success(),
-        "session shutdown failed: {}",
-        String::from_utf8_lossy(&stopped.stderr)
-    );
+struct DetachedSession<'a> {
+    runtime: &'a std::path::Path,
+    name: &'a str,
+}
 
-    #[cfg(unix)]
-    {
-        let runtime_state = runtime.join("vvmux");
-        for _ in 0..100 {
-            if std::fs::read_dir(&runtime_state).is_ok_and(|mut entries| entries.next().is_none()) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+impl<'a> DetachedSession<'a> {
+    fn start(runtime: &'a std::path::Path) -> Self {
+        // Windows pipes are scoped to the user, not the temporary runtime directory.
+        let name = runtime.file_name().unwrap().to_str().unwrap();
+        let mut command = common::vvmux_command(runtime);
+        #[cfg(windows)]
+        command.envs(common::windows_session_environment(runtime));
+        let created = command.args(["new", "-s", name, "-d"]).output().unwrap();
+        assert!(
+            created.status.success(),
+            "session creation failed: {}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+        Self { runtime, name }
+    }
+
+    fn instance(&self) -> String {
+        let listed = common::vvmux_command(self.runtime)
+            .args(["list", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            listed.status.success(),
+            "session listing failed: {}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        let listing: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+        let session = listing["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == self.name)
+            .expect("tunnel session missing from listing");
+        assert_eq!(
+            session["responsive"], true,
+            "tunnel session stopped responding"
+        );
+        session["instance_nonce"].as_str().unwrap().to_owned()
+    }
+}
+
+impl Drop for DetachedSession<'_> {
+    fn drop(&mut self) {
+        let runtime = self.runtime;
+        let name = self.name;
+        let stopped = common::vvmux_command(runtime)
+            .args(["kill-session", "--target", name])
+            .output();
+        if std::thread::panicking() {
+            return;
         }
-        panic!("session {name} did not remove its runtime artifacts after shutdown");
+        let stopped = stopped.unwrap();
+        assert!(
+            stopped.status.success(),
+            "session shutdown failed: {}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+
+        #[cfg(unix)]
+        {
+            let runtime_state = runtime.join("vvmux");
+            for _ in 0..100 {
+                if std::fs::read_dir(&runtime_state)
+                    .is_ok_and(|mut entries| entries.next().is_none())
+                {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("session {name} did not remove its runtime artifacts after shutdown");
+        }
     }
 }
 
@@ -364,15 +419,7 @@ async fn a_tunnel_leg_drives_a_real_session() {
     let harness = TunnelHarness::start("test-code").await;
 
     // Create a detached session in the same runtime as the gateway.
-    let created = common::vvmux_command(runtime.path())
-        .args(["new", "-s", "tun", "-d"])
-        .output()
-        .unwrap();
-    assert!(
-        created.status.success(),
-        "session creation failed: {}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    let session = DetachedSession::start(runtime.path());
 
     let (_machine_id, mut gateway) = enroll_and_connect(&harness, runtime.path());
     let status = timeout(Duration::from_secs(10), harness.next_control())
@@ -415,7 +462,7 @@ async fn a_tunnel_leg_drives_a_real_session() {
     leg.sink
         .send(axum::extract::ws::Message::Text(
             serde_json::json!({
-                "type": "attach", "request_id": 1, "name": "tun",
+                "type": "attach", "request_id": 1, "name": session.name,
                 "display": {"columns": 80, "rows": 24, "cell_width": 9, "cell_height": 18},
                 "takeover": true, "vivid": false
             })
@@ -439,7 +486,7 @@ async fn a_tunnel_leg_drives_a_real_session() {
                         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
                         assert_ne!(value["type"], "error", "attach error: {value}");
                         if value["type"] == "attached" {
-                            assert_eq!(value["name"], "tun");
+                            assert_eq!(value["name"], session.name);
                             attached = true;
                         }
                     }
@@ -457,7 +504,7 @@ async fn a_tunnel_leg_drives_a_real_session() {
     // Terminal input through the leg reaches a real shell.
     leg.sink
         .send(axum::extract::ws::Message::Binary(
-            "printf 'tunnel-ok\\n'\r".as_bytes().to_vec().into(),
+            "echo tunnel-ok\r".as_bytes().to_vec().into(),
         ))
         .await
         .unwrap();
@@ -505,7 +552,6 @@ async fn a_tunnel_leg_drives_a_real_session() {
 
     gateway.kill().unwrap();
     gateway.wait().unwrap();
-    stop_session(runtime.path(), "tun");
 }
 
 #[test]
@@ -631,15 +677,8 @@ async fn a_tunnel_loss_reconnects_and_sessions_survive() {
     let runtime = short_runtime_directory();
     let harness = TunnelHarness::start("test-code").await;
 
-    let created = common::vvmux_command(runtime.path())
-        .args(["new", "-s", "keep", "-d"])
-        .output()
-        .unwrap();
-    assert!(
-        created.status.success(),
-        "session creation failed: {}",
-        String::from_utf8_lossy(&created.stderr)
-    );
+    let session = DetachedSession::start(runtime.path());
+    let instance = session.instance();
 
     let (_machine_id, mut gateway) = enroll_and_connect(&harness, runtime.path());
     let status = timeout(Duration::from_secs(10), harness.next_control())
@@ -659,19 +698,14 @@ async fn a_tunnel_loss_reconnects_and_sessions_survive() {
         "expected a second machine_status after reconnect"
     );
 
-    let listed = common::vvmux_command(runtime.path())
-        .args(["list"])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&listed.stdout);
-    assert!(
-        stdout.contains("keep"),
-        "session did not survive the tunnel loss: {stdout}"
+    assert_eq!(
+        session.instance(),
+        instance,
+        "tunnel loss replaced the session"
     );
 
     gateway.kill().unwrap();
     gateway.wait().unwrap();
-    stop_session(runtime.path(), "keep");
 }
 
 /// The gateway must refuse `ws://` to a non-loopback host before connecting.

@@ -7,6 +7,25 @@ mod tunnel;
 #[cfg(feature = "server-capability")]
 pub use tunnel::*;
 
+/// Give a Windows test session one long-lived shell, independent of the caller.
+///
+/// An explicit --config still picks up %APPDATA%\vvmux\startup.toml. If the last
+/// pane exits during startup the daemon removes its pipe before the client connects.
+#[cfg(windows)]
+pub fn windows_session_environment(root: &std::path::Path) -> [(String, String); 2] {
+    let config = root.join("vvmux");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[general]\nshell = 'cmd.exe'\n[plugins]\nenabled = false\n[session]\nauto_snapshot = false\n",
+    )
+    .unwrap();
+    [
+        ("APPDATA".into(), root.to_str().unwrap().into()),
+        ("AGENT_MESH_WATCH".into(), "off".into()),
+    ]
+}
+
 /// Run a `vvmux` binary command with an isolated runtime directory.
 ///
 /// `HOME` is isolated along with the XDG directories, and it is not optional. Pane shells are login

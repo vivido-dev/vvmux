@@ -1,11 +1,9 @@
 #![cfg(windows)]
 
-use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use vvmux_terminal::pty::PtyProcess;
 use vvmux_terminal::{Terminal, TerminalEvent};
@@ -127,56 +125,41 @@ fn anchors_survive_real_conpty_bottom_row_wrapping() {
 
 #[test]
 fn detached_server_reports_readiness_from_a_conpty_shell() {
-    let executable = PathBuf::from(env!("CARGO_BIN_EXE_vvmux"));
-    let cwd = executable.parent().unwrap();
-    let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| OsString::from("cmd.exe"));
-    let session = format!(
-        "conpty-readiness-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let parts = PtyProcess::spawn(&shell, None, cwd, 80, 24, &[]).unwrap();
-    let control = parts.control.clone();
-    let mut reader = parts.reader;
-    let (sender, receiver) = mpsc::channel();
-    let reader_thread = std::thread::spawn(move || {
-        let mut buffer = [0_u8; 4096];
-        while let Ok(read) = reader.read(&mut buffer) {
-            if read == 0 || sender.send(buffer[..read].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
+    use super::windows_ctrl_c_support::{Console, PROMPT};
 
-    let quoted_executable = format!("\"{}\"", executable.display());
-    let command = format!("{quoted_executable} new -d -s {session}\r\n");
-    parts.input.send(command.as_bytes()).unwrap();
-
-    let expected = format!("created vvmux session {session}");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut output = Vec::new();
-    while Instant::now() < deadline && !String::from_utf8_lossy(&output).contains(&expected) {
-        if let Ok(chunk) = receiver.recv_timeout(Duration::from_millis(250)) {
-            output.extend(chunk);
-        }
-    }
-
-    let cleanup = Command::new(&executable)
-        .args(["kill-session", "-t", &session])
-        .output();
-    control.terminate_blocking();
-    drop(receiver);
-    reader_thread.join().unwrap();
-
+    let directory = tempfile::Builder::new()
+        .prefix("conpty-readiness-")
+        .tempdir()
+        .unwrap();
+    let session = directory.path().file_name().unwrap().to_str().unwrap();
+    let executable = std::path::Path::new(env!("CARGO_BIN_EXE_vvmux"));
+    let environment = crate::common::windows_session_environment(directory.path());
+    let mut console = Console::spawn_with_env(executable.parent().unwrap(), environment.into());
     assert!(
-        String::from_utf8_lossy(&output).contains(&expected),
-        "vvmux did not report readiness from ConPTY:\n{}",
-        String::from_utf8_lossy(&output)
+        console.wait(Duration::from_secs(10), |terminal| terminal
+            .visible_text(0)
+            .contains(PROMPT)),
+        "no host shell prompt:\n{}",
+        console.text()
     );
-    let cleanup = cleanup.unwrap();
+
+    console
+        .input
+        .send(format!("\"{}\" new -d -s {session}\r", executable.display()).as_bytes())
+        .unwrap();
+    let expected = format!("created vvmux session {session}");
+    let ready = console.wait(Duration::from_secs(15), |terminal| {
+        terminal.visible_text(0).contains(&expected)
+    });
+    let cleanup = Command::new(executable)
+        .args(["kill-session", "-t", session])
+        .output()
+        .unwrap();
+    assert!(
+        ready,
+        "vvmux did not report readiness from ConPTY:\n{}",
+        console.text()
+    );
     assert!(
         cleanup.status.success(),
         "could not clean up ConPTY test session: {}",
