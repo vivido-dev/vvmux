@@ -60,7 +60,7 @@ vivid_protocol = { version = "1.5", path = "../vivid_protocol" }
 vivid_sdk = { version = "1.5", path = "../vivid_sdk" }
 vvmux-plugin-api = { version = "0.5.5", path = "vvmux-plugin-api" }
 vvmux-plugin-sdk = { version = "0.1.0", path = "vvmux-plugin-sdk" }
-vvte = { version = "0.15", path = "../vvte", default-features = false }
+vvte = { version = "0.16", path = "../vvte", default-features = false }
 # Track the current wasmtime line rather than an older maintenance one: the sandbox and WASI
 # host surfaces are where security fixes land, and falling behind is how this pin previously
 # ended up on a release with open advisories. `wasmtime` and `wasmtime-wasi` are one versioned

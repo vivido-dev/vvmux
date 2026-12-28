@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "vivid_gateway"
-version = "1.5.13"
+version = "1.5.14"
 dependencies = [
  "sha2 0.11.0",
  "vivid_protocol",
@@ -3416,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "vivid_sdk"
-version = "1.5.13"
+version = "1.5.14"
 dependencies = [
  "getrandom 0.4.3",
  "log",
@@ -3509,7 +3509,7 @@ dependencies = [
 
 [[package]]
 name = "vvte"
-version = "0.15.3"
+version = "0.16.0"
 dependencies = [
  "bitflags",
  "cursor-icon",
