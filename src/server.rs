@@ -573,6 +573,8 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
 
     /// Writes a registry recording a foreign VVMX version, as a server built before a version bump
     /// would have left behind, and removes its uniquely named artifacts afterwards.
@@ -654,20 +656,26 @@ mod tests {
         assert_eq!(described, "bad VVMX magic");
     }
 
-    /// A leftover endpoint file with no listener, exactly as a server killed without cleanup
-    /// leaves behind. Dropping the listener does not unlink the path, so connecting to it is
-    /// refused rather than reported as missing.
+    // A parallel test spawning a child can briefly retain a copy of the listener
+    // until exec. Require the same refusal as orphan cleanup before testing it.
+    fn wait_for_refusal(endpoint: &Path) {
+        for _ in 0..100 {
+            match UnixStream::connect(endpoint) {
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => return,
+                Err(error) => panic!("could not probe the stale socket: {error}"),
+                Ok(_) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        panic!("staged endpoint remained connectable after its listener closed");
+    }
+
+    /// Leave a socket behind as a server killed without cleanup would.
     fn leave_stale_endpoint(paths: &RuntimePaths) -> Option<()> {
-        match std::os::unix::net::UnixListener::bind(&paths.socket) {
+        match UnixListener::bind(&paths.socket) {
             Ok(listener) => {
                 drop(listener);
-                for _ in 0..100 {
-                    if !platform::session_is_connectable(&paths.socket) {
-                        return Some(());
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                }
-                panic!("staged session endpoint remained connectable after its listener closed");
+                wait_for_refusal(&paths.socket);
+                Some(())
             }
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
                 eprintln!("skipping stale-endpoint socket test: {error}");
@@ -686,17 +694,20 @@ mod tests {
 
     #[test]
     fn orphaned_presenter_cleanup_requires_an_unserved_socket() {
-        use std::os::unix::net::UnixListener;
         let directory = tempfile::tempdir().unwrap();
         let endpoint = directory.path().join("media");
         let listener = UnixListener::bind(&endpoint).unwrap();
+        // Model a child holding the socket open after the original handle closes.
+        let inherited = listener.try_clone().unwrap();
+        drop(listener);
         assert_eq!(
             platform::reclaim_orphan_presenter(&endpoint)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::AddrInUse
         );
-        drop(listener);
+        drop(inherited);
+        wait_for_refusal(&endpoint);
         platform::reclaim_orphan_presenter(&endpoint).unwrap();
         assert!(!endpoint.exists());
         fs::write(&endpoint, b"keep").unwrap();
