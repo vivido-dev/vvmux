@@ -34,7 +34,7 @@ fn reference_plugins_cover_install_discovery_invoke_pane_media_and_disable() {
     private_directory(&runtime);
     private_directory(&config_home);
     let config = write_config(directory.path());
-    write_vivi_helper(directory.path());
+    write_vyu_helper(directory.path());
     let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/plugins");
 
     for package in [
@@ -73,7 +73,7 @@ fn reference_plugins_cover_install_discovery_invoke_pane_media_and_disable() {
         config_home: config_home.clone(),
     };
 
-    let viewer = std::env::var_os("VVMUX_TEST_REAL_VIVI")
+    let viewer = std::env::var_os("VVMUX_TEST_REAL_VYU")
         .map(|_| super::multi_client::AttachedPluginViewer::new(&runtime, &name));
     let catalog = json(
         command(binary, &runtime, &config_home)
@@ -141,7 +141,7 @@ fn reference_plugins_cover_install_discovery_invoke_pane_media_and_disable() {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "real Vivi published no chart track"
+                "real Vyu published no chart track"
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
@@ -264,11 +264,11 @@ fn write_config(root: &Path) -> PathBuf {
     config
 }
 
-fn write_vivi_helper(root: &Path) {
-    let helper = root.join("vivi");
+fn write_vyu_helper(root: &Path) {
+    let helper = root.join("vyu");
     fs::write(
         &helper,
-        "#!/bin/sh\ntest \"$VVMUX_VIVI_PROTOCOL_VERSION\" = 1.5\nexit 0\n",
+        "#!/bin/sh\ntest \"$VVMUX_VYU_PROTOCOL_VERSION\" = 1.5\nexit 0\n",
     )
     .unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
@@ -294,9 +294,9 @@ fn command(binary: &str, runtime: &Path, config_home: &Path) -> Command {
         .env("XDG_RUNTIME_DIR", runtime)
         .env("XDG_CONFIG_HOME", config_home)
         .env(
-            "VVMUX_VIVI_BIN",
-            std::env::var_os("VVMUX_TEST_REAL_VIVI")
-                .map_or_else(|| runtime.parent().unwrap().join("vivi"), PathBuf::from),
+            "VVMUX_VYU_BIN",
+            std::env::var_os("VVMUX_TEST_REAL_VYU")
+                .map_or_else(|| runtime.parent().unwrap().join("vyu"), PathBuf::from),
         )
         .env_remove("VIVID_ENDPOINT")
         .env_remove("VIVID_TOKEN")

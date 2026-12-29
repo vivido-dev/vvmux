@@ -111,7 +111,7 @@ const ENTER_TERMINAL: &[u8] =
     b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[?2004l";
 const LEAVE_TERMINAL: &[u8] =
     b"\x1b[0m\x1b[=0u\x1b[?2004l\x1b[?1004l\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[?25h\x1b[?1049l";
-/// Cell size reported when the console exposes no font, matching Vivi's Windows fallback.
+/// Cell size reported when the console exposes no font, matching Vyu's Windows fallback.
 const DEFAULT_CELL_WIDTH_PX: u16 = 10;
 /// See [`DEFAULT_CELL_WIDTH_PX`].
 const DEFAULT_CELL_HEIGHT_PX: u16 = 20;
@@ -449,7 +449,7 @@ fn client_input_mode(original: u32) -> u32 {
 
 fn console_cell_size(size: Option<COORD>) -> (u16, u16) {
     // Pseudoconsole hosts may not expose a legacy console font. Vivid 1.0 requires nonzero cell
-    // and viewport dimensions, so use the same fallback geometry as Vivi on Windows.
+    // and viewport dimensions, so use the same fallback geometry as Vyu on Windows.
     let width = size
         .and_then(|size| u16::try_from(size.X).ok())
         .filter(|width| *width != 0)

@@ -1695,7 +1695,7 @@ fn run_bridge_worker(
     let mut active_nodes = Vec::new();
     let mut started_sources = HashSet::new();
     // A paused timed source normally rejects further media once it has started. Recovery is the
-    // exception: Vivi must pre-roll the replacement video and linked audio tracks before it can
+    // exception: Vyu must pre-roll the replacement video and linked audio tracks before it can
     // publish the new PLAY.
     let mut recovering_sources = HashSet::new();
     // `videos_needing_keyframes` is level-triggered projection state. Convert it to one request
@@ -2038,7 +2038,7 @@ fn run_bridge_worker(
                 .iter()
                 .map(|track| track.key)
                 .collect::<HashSet<_>>();
-            // ADVANCE_CHANNEL/FLUSH is Vivi's answer to an outer NEED_KEYFRAME as well as the
+            // ADVANCE_CHANNEL/FLUSH is Vyu's answer to an outer NEED_KEYFRAME as well as the
             // mechanism used by a user seek. Only the former is armed above. Adopt its serial in
             // the current physical track before comparing projections, so the response cannot be
             // mistaken for another user seek and close media already queued to that track.
@@ -2094,7 +2094,7 @@ fn run_bridge_worker(
             // generation-aware projection gate. Remember that for the whole rising recovery
             // edge, not only this serial-change snapshot: a later snapshot can still report the
             // keyframe need after `active_sources` has adopted the serial. Sending reason 5 then
-            // makes Vivi abandon the healthy seek and rewind the same GOP a second time.
+            // makes Vyu abandon the healthy seek and rewind the same GOP a second time.
             let mut early_keyframes = pending
                 .videos_needing_keyframes
                 .iter()
@@ -2102,7 +2102,7 @@ fn run_bridge_worker(
                 .filter(|source| !in_place_keyframe_recoveries.contains(source))
                 // A higher producer reset serial is the request's answer, not a transport loss.
                 // Rebuild the outer decoder below, but let the already-opening generation supply
-                // its keyframe instead of forcing Vivi to reset the same ordinary seek twice.
+                // its keyframe instead of forcing Vyu to reset the same ordinary seek twice.
                 .filter(|source| !producer_resets.contains(source))
                 .filter(|source| requested_virtual_keyframes.insert(*source))
                 .map(|source| BridgeKeyframeRequest {
@@ -2157,7 +2157,7 @@ fn run_bridge_worker(
                     source.key.surface,
                 )) {
                     // Do not transiently start a replacement surface with the stale pre-handoff
-                    // PLAY. Vivi publishes an exact recovery PLAY before its keyframe; keeping the
+                    // PLAY. Vyu publishes an exact recovery PLAY before its keyframe; keeping the
                     // rebuilt tracks paused makes that the only clock the new presenter observes.
                     source.playing = false;
                 }
@@ -2577,7 +2577,7 @@ fn run_bridge_worker(
         }
         // Timed media for a source that has not started is legitimate pre-roll. OuterBridge
         // acknowledges it after the outer socket write completes,
-        // replenishing the virtual presenter's initial grant so Vivi can supply enough linked
+        // replenishing the virtual presenter's initial grant so Vyu can supply enough linked
         // audio and reordered video to issue PLAY. Media a paused source may not deliver yet was
         // never popped: `source_admits_media_now` leaves it queued rather than retiring it here,
         // because a record dropped mid-stream is a reference gap and the recovery it earns costs
@@ -5863,7 +5863,7 @@ mod tests {
             }
         }
 
-        // Vivi answers NEED_KEYFRAME by advancing and flushing its channel. That increments the
+        // Vyu answers NEED_KEYFRAME by advancing and flushing its channel. That increments the
         // virtual decoder-reset serial on the same falling-edge snapshot that clears recovery.
         // The outer decoder asked for this reset, so adopting the serial must not replace it.
         let mut recovered_video = resumed_video;
@@ -6467,7 +6467,7 @@ mod tests {
                         } if *source == video_key
                     )
                 }),
-                "replacement tracks must remain paused until Vivi publishes recovery PLAY"
+                "replacement tracks must remain paused until Vyu publishes recovery PLAY"
             );
             let expected_recovery = BridgeKeyframeRequest {
                 source: video_key,
@@ -6493,7 +6493,7 @@ mod tests {
             // the initial playback command and inspect the exact recovery command below.
             let _ = presenter.take_play_commands();
 
-            // Vivi's fixed recovery behavior re-bases PLAY to the same-epoch recovery keyframe before
+            // Vyu's fixed recovery behavior re-bases PLAY to the same-epoch recovery keyframe before
             // submitting that packet. The worker must apply that playback-only update before media.
             let recovery_pts_us = 8_033_333;
             let recovery_play = vivid_sdk::presenter::BridgePlayRequest {

@@ -54,11 +54,11 @@ def action() -> None:
 
 
 def pane() -> None:
-    helper = os.environ.get("VVMUX_VIVI_BIN")
+    helper = os.environ.get("VVMUX_VYU_BIN")
     if not helper or not Path(helper).is_absolute():
-        raise RuntimeError("VVMUX_VIVI_BIN is unavailable; install release-matched Vivi")
-    if os.environ.get("VVMUX_VIVI_PROTOCOL_VERSION") != "1.5":
-        raise RuntimeError("release-matched Vivi protocol 1.5 is required")
+        raise RuntimeError("VVMUX_VYU_BIN is unavailable; install release-matched Vyu")
+    if os.environ.get("VVMUX_VYU_PROTOCOL_VERSION") != "1.5":
+        raise RuntimeError("release-matched Vyu protocol 1.5 is required")
     with tempfile.TemporaryDirectory(prefix="vvmux-chart-") as directory:
         image = Path(directory) / "chart.png"
         image.write_bytes(chart_png([3, 5, 4, 9, 7, 12, 10]))

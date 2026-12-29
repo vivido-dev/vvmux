@@ -323,13 +323,13 @@ impl SessionActor {
                     ("VVMUX_PLUGIN_INSTANCE".into(), plugin_instance.clone()),
                     ("VVMUX_PLUGIN_PANE".into(), launch.pane.id.clone()),
                 ];
-                if vivid_capability && let Some(helper) = launch.vivi_helper.as_ref() {
+                if vivid_capability && let Some(helper) = launch.vyu_helper.as_ref() {
                     extra_env.extend([
                         (
-                            "VVMUX_VIVI_BIN".into(),
+                            "VVMUX_VYU_BIN".into(),
                             helper.to_string_lossy().into_owned(),
                         ),
-                        ("VVMUX_VIVI_PROTOCOL_VERSION".into(), "1.5".into()),
+                        ("VVMUX_VYU_PROTOCOL_VERSION".into(), "1.5".into()),
                     ]);
                 }
                 let spec = PaneSpawn {

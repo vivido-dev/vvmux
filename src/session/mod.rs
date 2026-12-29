@@ -291,7 +291,7 @@ pub(crate) struct PluginPaneLaunch {
     pub(crate) scope: crate::plugin_supervisor::RuntimeScope,
     pub(crate) package_digest: String,
     pub(crate) package_root: PathBuf,
-    pub(crate) vivi_helper: Option<PathBuf>,
+    pub(crate) vyu_helper: Option<PathBuf>,
     pub(crate) pane: vvmux_plugin_api::Pane,
 }
 

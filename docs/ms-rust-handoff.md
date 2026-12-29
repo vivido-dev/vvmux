@@ -175,7 +175,7 @@ Windows-only fallout fixed:
 - The Windows Python overlay test converts coordinates through checked i32 conversion
   before lossless f64 conversion.
 - image_probe::probe_first_image_after_cls is now an explicitly ignored manual diagnostic:
-  it requires a separately built sibling vivi.exe and machine-specific native libraries,
+  it requires a separately built sibling vyu.exe and machine-specific native libraries,
   prints observations rather than asserting image acceptance, and cannot run on a clean vvmux
   CI checkout. Its quiet-output wait now has a ten-second ceiling so continuous redraws cannot
   keep it waiting indefinitely. The original run completed this diagnostic successfully
@@ -223,7 +223,7 @@ same priority as a local Windows run.
    caused them), and the `session.rs → session/mod.rs` rename. In the root repo: the workflow
    file, the `AI/vvmux-AGENTS.md` edit, and the submodule pointer. **No Claude/Anthropic
    attribution lines** in commit messages or PR bodies (repo rule).
-4. Leave alone: `research/competitors/…`, `vivid_sdk`, `vivida`, `vivido`, `vivi`,
+4. Leave alone: `research/competitors/…`, `vivid_sdk`, `vivida`, `vivido`, `vyu`,
    `vivido.js.old/` — pre-existing or parallel work, not part of this remediation.
 
 ## 6. Known follow-ups deliberately deferred (breaking API changes)

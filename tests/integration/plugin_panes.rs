@@ -33,7 +33,7 @@ fn plugin_panes_use_real_pty_placement_identity_vivid_and_owner_scoped_cleanup()
     let config_home = directory.path().join("config");
     private_directory(&runtime);
     private_directory(&config_home);
-    let vivi_helper = write_vivi_helper(directory.path()).canonicalize().unwrap();
+    let vyu_helper = write_vyu_helper(directory.path()).canonicalize().unwrap();
     let config = write_config(directory.path());
     let package = write_package(directory.path());
     assert_success(
@@ -76,7 +76,7 @@ fn plugin_panes_use_real_pty_placement_identity_vivid_and_owner_scoped_cleanup()
         &config_home,
         &first,
         2,
-        &format!("vivi={} protocol=1.5", vivi_helper.display()),
+        &format!("vyu={} protocol=1.5", vyu_helper.display()),
     );
     wait_text(binary, &runtime, &config_home, &second, 2, "PLUGIN split");
 
@@ -198,7 +198,7 @@ fn write_package(root: &Path) -> PathBuf {
         &script,
         br#"#!/bin/sh
 label=$1
-printf 'PLUGIN %s id=%s instance=%s vivid=%s vivi=%s protocol=%s\r\n' "$label" "$VVMUX_PLUGIN_ID" "$VVMUX_PLUGIN_INSTANCE" "${VIVID_ROOT_SECRET:+yes}" "$VVMUX_VIVI_BIN" "$VVMUX_VIVI_PROTOCOL_VERSION"
+printf 'PLUGIN %s id=%s instance=%s vivid=%s vyu=%s protocol=%s\r\n' "$label" "$VVMUX_PLUGIN_ID" "$VVMUX_PLUGIN_INSTANCE" "${VIVID_ROOT_SECRET:+yes}" "$VVMUX_VYU_BIN" "$VVMUX_VYU_PROTOCOL_VERSION"
 if test "$label" = exit; then exit 9; fi
 while IFS= read -r line; do printf 'INPUT %s\r\n' "$line"; done
 "#,
@@ -247,8 +247,8 @@ command = ["./pane.sh", "exit"]
     package
 }
 
-fn write_vivi_helper(root: &Path) -> PathBuf {
-    let helper = root.join("vivi");
+fn write_vyu_helper(root: &Path) -> PathBuf {
+    let helper = root.join("vyu");
     fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
     helper
@@ -386,7 +386,7 @@ fn command(binary: &str, runtime: &Path, config_home: &Path) -> Command {
     command
         .env("XDG_RUNTIME_DIR", runtime)
         .env("XDG_CONFIG_HOME", config_home)
-        .env("VVMUX_VIVI_BIN", runtime.parent().unwrap().join("vivi"))
+        .env("VVMUX_VYU_BIN", runtime.parent().unwrap().join("vyu"))
         .env_remove("VIVID_ENDPOINT")
         .env_remove("VIVID_TOKEN")
         .env_remove("VIVID_ROOT_SECRET");

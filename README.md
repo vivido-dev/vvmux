@@ -39,7 +39,7 @@ bump the API crate version and vvmux's minimum dependency version together; a lo
 build alone cannot verify that the published API provides them.
 
 The primary Windows distribution is the signed Vivido Suite EXE/MSI. It installs `vvmux.exe`
-beside Vivido, Vivi, and vvssh below `%LOCALAPPDATA%\Programs\Vivido`, adds that directory to the
+beside Vivido, Vyu, and vvssh below `%LOCALAPPDATA%\Programs\Vivido`, adds that directory to the
 user PATH, refuses upgrade or uninstall while a live session exists, and preserves
 `%APPDATA%\vvmux`, including `config.toml`. The older signed ZIP scripts remain available only for
 transition/testing and are not the primary public release path.

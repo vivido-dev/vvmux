@@ -37,14 +37,14 @@ fn normalized(transcript: &[u8]) -> String {
 }
 
 #[test]
-#[ignore = "manual image diagnostic; requires separately built vivi and its native libraries"]
+#[ignore = "manual image diagnostic; requires separately built vyu and its native libraries"]
 fn probe_first_image_after_cls() {
     let executable = PathBuf::from(env!("CARGO_BIN_EXE_vvmux"));
-    let vivi = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let vyu = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
-        .join("vivi/target/debug/vivi.exe");
-    assert!(vivi.exists());
+        .join("vyu/target/debug/vyu.exe");
+    assert!(vyu.exists());
     let image_directory = tempfile::tempdir().unwrap();
     let test_png = image_directory.path().join("test.png");
     std::fs::write(
@@ -124,7 +124,7 @@ fn probe_first_image_after_cls() {
         .send(b"set PATH=F:\\Programs\\vcpkg\\installed\\x64-windows\\bin;%PATH%\r\n")
         .unwrap();
     wait_quiet(&mut transcript, 800);
-    let run_vivi = format!("\"{}\" -v \"{}\"\r\n", vivi.display(), test_png.display());
+    let run_vyu = format!("\"{}\" -v \"{}\"\r\n", vyu.display(), test_png.display());
 
     for (label, do_cls) in [
         ("run-1 (fresh)", false),
@@ -136,7 +136,7 @@ fn probe_first_image_after_cls() {
             wait_quiet(&mut transcript, 1200);
         }
         transcript.clear();
-        parts.input.send(run_vivi.as_bytes()).unwrap();
+        parts.input.send(run_vyu.as_bytes()).unwrap();
         let done = wait_for("cells", 15_000, &mut transcript);
         wait_quiet(&mut transcript, 2500);
         let text = normalized(&transcript);

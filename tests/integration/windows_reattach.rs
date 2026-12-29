@@ -134,14 +134,14 @@ fn detach_then_immediate_reattach_repaints_the_session() {
             .parent()
             .unwrap()
             .to_path_buf();
-        let vivi = repository.join("vivi/target/release/vivi.exe");
+        let vyu = repository.join("vyu/target/release/vyu.exe");
         let image = repository.join("medias/lenna.png");
         parts
             .input
             .send(
                 format!(
                     "\"{}\" --no-wait --zoom 0.1 \"{}\"\r\n",
-                    vivi.display(),
+                    vyu.display(),
                     image.display()
                 )
                 .as_bytes(),
