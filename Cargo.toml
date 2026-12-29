@@ -31,13 +31,13 @@ getrandom = "0.4"
 hex = "0.4"
 httpdate = "1"
 image = { version = "0.25", default-features = false }
-jsonschema = { version = "0.60", default-features = false }
+jsonschema = { version = "0.68", default-features = false }
 libc = "0.2"
 log = "0.4"
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "3.7", default-features = false }
 rcgen = "0.14"
 regex = { version = "1", default-features = false }
-rpassword = "7"
+rpassword = "8"
 rustls = "0.23"
 rustls-native-certs = "0.8"
 schemars = "1.2"
@@ -65,11 +65,11 @@ vvte = { version = "0.16", path = "../vvte", default-features = false }
 # host surfaces are where security fixes land, and falling behind is how this pin previously
 # ended up on a release with open advisories. `wasmtime` and `wasmtime-wasi` are one versioned
 # surface and must move together; their locked line sets the `vvmux` MSRV.
-wasmtime = { version = "50", default-features = false }
-wasmtime-wasi = { version = "50", default-features = false }
+wasmtime = { version = "52", default-features = false }
+wasmtime-wasi = { version = "52", default-features = false }
 wat = "1"
-windows-sys = "0.61"
-wit-bindgen = "0.63"
+windows-sys = "0.101"
+wit-bindgen = "0.64"
 zeroize = "1.9"
 
 [lib]
@@ -120,7 +120,10 @@ unicode-width.workspace = true
 url.workspace = true
 vivid_gateway.workspace = true
 vivid_protocol.workspace = true
-vivid_sdk = { workspace = true, features = ["presenter", "terminal-input-carrier"] }
+vivid_sdk = { workspace = true, features = [
+  "presenter",
+  "terminal-input-carrier",
+] }
 vvmux-plugin-api.workspace = true
 vvte = { workspace = true, features = ["std", "ansi"] }
 wasmtime = { workspace = true, features = [
