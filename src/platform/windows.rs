@@ -832,7 +832,7 @@ pub fn open_windows_registry_file(path: &std::path::Path, delete_access: bool) -
 }
 
 pub fn delete_open_windows_registry_file(file: &File) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the file handle is open for the call, and the pointer and length describe the live
     // `disposition` structure.
     if unsafe {

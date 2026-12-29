@@ -3,8 +3,8 @@ name = "vvmux"
 version = "0.5.7"
 authors.workspace = true
 edition.workspace = true
-# The locked wasmtime 50 / cranelift 0.137 line requires Rust 1.97.
-rust-version = "1.97"
+# The locked Wasmtime 52 and Cranelift 0.139 crates require Rust 1.98.
+rust-version = "1.98"
 license.workspace = true
 repository.workspace = true
 description = "A detachable Vivid-aware terminal multiplexer"
