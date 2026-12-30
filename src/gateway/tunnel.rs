@@ -919,7 +919,7 @@ async fn connect_websocket_config(
             }
             Arc::new(
                 rustls::ClientConfig::builder_with_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
+                    rustls::crypto::aws_lc_rs::default_provider(),
                 ))
                 .with_safe_default_protocol_versions()
                 .map_err(io::Error::other)?
@@ -1084,7 +1084,7 @@ mod tests {
         let certificate = cert.der().clone();
         let private_key = rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der());
         let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -1114,7 +1114,7 @@ mod tests {
         roots.add(certificate).unwrap();
         let client_config = Arc::new(
             rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .unwrap()

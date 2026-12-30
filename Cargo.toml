@@ -97,7 +97,7 @@ mimalloc.workspace = true
 memchr = "2"
 regex = { workspace = true, features = ["std", "unicode-case", "unicode-perl"] }
 rpassword = { workspace = true, optional = true }
-rustls = { workspace = true, features = ["ring"], optional = true }
+rustls = { workspace = true, features = ["aws_lc_rs"], optional = true }
 rustls-native-certs = { workspace = true, optional = true }
 schemars.workspace = true
 semver = { workspace = true, features = ["serde"] }
