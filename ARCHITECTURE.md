@@ -276,7 +276,10 @@ and bounded binary render/media records,
 pane-scoped sanitized media status and waits, bridge-instance correlation, and metadata-only media
 traces. Host terminal focus, pixel mouse input, and focused-pane Kitty keyboard flags retain their
 coordinate and mode semantics across the nested terminal boundary. Focus reaches only a pane whose
-program enabled focus reporting. Media snapshots also preserve each inner track's live/timed mode
+program enabled focus reporting. The frontend sends each input-mode change to the host. Between
+input reads the parser needs the latest keyboard flags and coordinate mode, plus any intervening
+Kitty reset. Keeping this state in one slot lets the IPC reader continue delivering media during
+a blocking Windows console read. Media snapshots also preserve each inner track's live/timed mode
 and whether the authoritative surface slot map currently activates it, so live raster/audio groups
 are reactivated without inventing a PLAY transition. Applied projections report recreated retained
 tracks explicitly, allowing the actor to rehydrate a fresh outer image/raster attachment even when

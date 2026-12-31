@@ -288,7 +288,10 @@ pub fn attach(
     // Authoritative float-edit mode state travels from the reader thread to the input loop
     // through this bounded channel; edit keys are parsed only while a confirmed mode is active.
     let (mode_sender, mode_receiver) = mpsc::sync_channel::<(u64, bool)>(8);
-    let (input_mode_sender, input_mode_receiver) = mpsc::sync_channel::<(u8, MouseCoordinates)>(8);
+    // A ConPTY read can wait for a character through many overlay focus
+    // changes. Never park the IPC reader (including media) behind that read.
+    let input_mode = Arc::new(Mutex::new(client_input::PendingInputMode::default()));
+    let reported_mode = Arc::clone(&input_mode);
     let (plugin_keymap_sender, plugin_keymap_receiver) = mpsc::sync_channel(8);
     let output = terminal.output()?;
     let output = Arc::new(Mutex::new(output));
@@ -613,7 +616,10 @@ pub fn attach(
                         } else {
                             MouseCoordinates::Cells
                         };
-                        let _ = input_mode_sender.send((keyboard_flags, coordinates));
+                        reported_mode
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .update(keyboard_flags, coordinates);
                     }
                     ServerMessage::MediaRole { presenter } => {
                         // The following projection removes or adds exclusive tracks. Keep the
@@ -759,10 +765,10 @@ pub fn attach(
                     }
                 }
             }
-            while let Ok((flags, coordinates)) = input_mode_receiver.try_recv() {
-                parser.set_keyboard_flags(flags);
-                parser.set_mouse_coordinates(coordinates);
-            }
+            input_mode
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .apply(&mut parser);
             while let Ok(bindings) = plugin_keymap_receiver.try_recv() {
                 parser.set_plugin_bindings(bindings);
             }
@@ -815,6 +821,11 @@ pub fn attach(
                 (!expired.is_empty()).then_some(expired)
             };
             if let Some(input) = input {
+                // The host may have switched encodings during read_input.
+                input_mode
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .apply(&mut parser);
                 let input = win32_input.decode(&input);
                 let parsed = if let Some(mode_id) = float_mode {
                     // Scan edit keys before the ordinary prefix/mouse parser. In particular, that

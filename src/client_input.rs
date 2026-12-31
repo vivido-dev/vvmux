@@ -1,3 +1,4 @@
+// Rust guideline compliant 2026-10-07
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,31 @@ pub(crate) enum ParsedInput {
 pub(crate) enum MouseCoordinates {
     Cells,
     Pixels,
+}
+
+/// Between reads the parser needs only the latest host encoding, plus any
+/// transition out of Kitty mode that invalidated suppressed key releases.
+#[derive(Default)]
+pub(crate) struct PendingInputMode {
+    latest: Option<(u8, MouseCoordinates)>,
+    reset_releases: bool,
+}
+
+impl PendingInputMode {
+    pub(crate) fn update(&mut self, flags: u8, coordinates: MouseCoordinates) {
+        self.latest = Some((flags, coordinates));
+        self.reset_releases |= flags == 0;
+    }
+
+    pub(crate) fn apply(&mut self, parser: &mut PrefixParser) {
+        if let Some((flags, coordinates)) = self.latest.take() {
+            if std::mem::take(&mut self.reset_releases) {
+                parser.suppressed_kitty_releases.clear();
+            }
+            parser.set_keyboard_flags(flags);
+            parser.set_mouse_coordinates(coordinates);
+        }
+    }
 }
 
 /// How long a lone ESC may be held while the parser waits to see whether it begins a longer
@@ -1224,6 +1250,26 @@ fn prefix_sequence(sequence: &[u8]) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_burst_preserves_keyboard_reset_and_final_mouse_mode() {
+        let mut parser = PrefixParser::default();
+        let mut pending = PendingInputMode::default();
+        parser.set_keyboard_flags(3);
+        parser.suppressed_kitty_releases.insert(65);
+        for _ in 0..32 {
+            pending.update(0, MouseCoordinates::Cells);
+            pending.update(27, MouseCoordinates::Pixels);
+        }
+        pending.apply(&mut parser);
+        assert_eq!(parser.keyboard_flags, 27);
+        assert_eq!(parser.mouse_coordinates, MouseCoordinates::Pixels);
+        assert!(parser.suppressed_kitty_releases.is_empty());
+        parser.suppressed_kitty_releases.insert(66);
+        pending.update(3, MouseCoordinates::Cells);
+        pending.apply(&mut parser);
+        assert!(parser.suppressed_kitty_releases.contains(&66));
+    }
 
     /// Ctrl+B then `h`, exactly as Windows Terminal delivered them in win32-input-mode: bare Ctrl
     /// presses, the chord's press and release, Ctrl's release, then `h` down and up.
