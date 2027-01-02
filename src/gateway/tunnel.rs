@@ -10,6 +10,9 @@
 //! socket lives; gateway-originated application pings prove the state machine is
 //! running. Three consecutive misses declare the peer dead. Reconnect uses
 //! full-jittered exponential backoff and honors `Retry-After`.
+//!
+//! With `--mobile-stdio`, the gateway also offers mobile streams, and hands them
+//! to the program that started it (see `mobile.rs`).
 
 use std::collections::HashSet;
 use std::io;
@@ -29,7 +32,8 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::{RETRY_AFTER, SEC_WEBSOCKET_PROTOCOL};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use super::identity::MachineIdentity;
+use super::identity::{self, MachineIdentity};
+use super::mobile::{self, Channel};
 use super::protocol::{MAX_FRAME_BYTES, VERSION as VVWS_VERSION};
 use super::transport::{
     Frame, FrameSink, FrameStream, TungsteniteSink, TungsteniteStream, TunnelStream,
@@ -38,6 +42,8 @@ use super::{GatewayState, TunnelContext, vivid};
 
 /// The control-tunnel subprotocol.
 pub(crate) const TUNNEL_SUBPROTOCOL: &str = "vvtun.v2";
+/// The same with mobile streams. A relay that does not know it selects [`TUNNEL_SUBPROTOCOL`].
+const MOBILE_SUBPROTOCOL: &str = "vvtun.v2.mobile";
 
 /// Largest tunnel control message, in bytes.
 const CONTROL_MAX_BYTES: usize = 64 * 1024;
@@ -53,6 +59,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
 /// Longest reconnect delay, so a long outage is retried at least once a minute.
 const RECONNECT_MAX: Duration = Duration::from_mins(1);
+/// How long requests that are being carried out may still take when the gateway ends.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default interval between tunnel heartbeats.
 const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(30);
 /// Default number of missed heartbeats before the peer is declared dead.
@@ -65,6 +73,8 @@ pub(crate) struct ConnectOptions {
     pub acknowledge_content_visible_gateway: bool,
     pub allow_accounts: Vec<String>,
     pub allow_kill: bool,
+    /// Whether the program at standard input and output serves phones.
+    pub mobile_stdio: bool,
     pub carrier: TunnelCarrier,
     /// Test and diagnostic knobs; the defaults are the VVTUN/2 defaults.
     pub heartbeat: Option<Duration>,
@@ -109,6 +119,9 @@ enum ServerControl {
         ticket: String,
         #[serde(default)]
         subprotocols: Vec<String>,
+        /// Bytes per second. Mobile legs have it, and no others.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate: Option<u64>,
     },
     SessionRequest {
         request_id: String,
@@ -177,6 +190,7 @@ struct TunnelRunner {
     handshake_timeout: Duration,
     legs: Arc<Semaphore>,
     metadata: Arc<super::metadata::MetadataService>,
+    mobile: Option<Arc<Channel>>,
 }
 
 struct ConnectEndpoints {
@@ -208,6 +222,19 @@ pub(crate) fn run_connect(
             ),
         )
     })?;
+    // The relay keeps one tunnel per machine, so that two gateways would replace each other forever.
+    let _lock = identity::lock(&options.identity_file)?;
+    let (mobile, program_ended) = if options.mobile_stdio {
+        let (channel, ended) = Channel::start(io::stdin(), io::stdout())?;
+        channel.report(&serde_json::json!({
+            "state": "ready",
+            "machine_id": identity.machine_id(),
+            "origin": endpoints.hostname,
+        }));
+        (Some(channel), Some(ended))
+    } else {
+        (None, None)
+    };
     let runner = TunnelRunner {
         url: endpoints.control_url,
         hostname: endpoints.hostname,
@@ -222,12 +249,29 @@ pub(crate) fn run_connect(
         handshake_timeout: options.handshake_timeout.unwrap_or(HANDSHAKE_TIMEOUT),
         legs: Arc::new(Semaphore::new(MAX_TUNNEL_LEGS)),
         metadata: super::metadata::MetadataService::new(),
+        mobile,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("vvmux-tunnel")
         .build()?;
-    runtime.block_on(run_reconnect_loop(&runner))
+    let result = runtime.block_on(async {
+        tokio::select! {
+            result = run_reconnect_loop(&runner) => result,
+            () = ended(program_ended) => Ok(()),
+        }
+    });
+    runtime.shutdown_timeout(SHUTDOWN_TIMEOUT);
+    result
+}
+
+/// Waits for the end of the program that serves phones, if there is one.
+async fn ended(program: Option<tokio::sync::oneshot::Receiver<()>>) {
+    match program {
+        // A dropped sender means the same.
+        Some(program) => drop(program.await),
+        None => std::future::pending().await,
+    }
 }
 
 /// Validate a deployment base or an explicit WebSocket URL and derive
@@ -336,6 +380,8 @@ impl From<io::Error> for TunnelAttemptError {
 
 struct ConnectedTunnel {
     socket: TunnelStream,
+    /// The subprotocol that the relay selected, which is one of those that were offered.
+    subprotocol: Option<String>,
 }
 
 async fn run_reconnect_loop(runner: &TunnelRunner) -> io::Result<()> {
@@ -373,12 +419,15 @@ async fn run_tunnel_once(runner: &TunnelRunner) -> Result<(bool, Option<u64>), T
 async fn run_websocket_tunnel_once(
     runner: &TunnelRunner,
 ) -> Result<(bool, Option<u64>), TunnelAttemptError> {
-    let connected = connect_websocket(
-        &runner.url,
-        &[TUNNEL_SUBPROTOCOL.to_owned()],
-        CONTROL_MAX_BYTES,
-    )
-    .await?;
+    let mut offered = vec![TUNNEL_SUBPROTOCOL.to_owned()];
+    if runner.mobile.is_some() {
+        offered.insert(0, MOBILE_SUBPROTOCOL.to_owned());
+    }
+    let connected = connect_websocket(&runner.url, &offered, CONTROL_MAX_BYTES).await?;
+    let mobile = runner
+        .mobile
+        .as_ref()
+        .filter(|_| connected.subprotocol.as_deref() == Some(MOBILE_SUBPROTOCOL));
     let stream = connected.socket;
 
     let (mut sink, mut reader) = {
@@ -463,6 +512,9 @@ async fn run_websocket_tunnel_once(
     if runner.allow_kill {
         capabilities.push("session-kill-v1");
     }
+    if mobile.is_some() {
+        capabilities.push("mobile-v1");
+    }
     send_control(
         &mut sink,
         &ClientControl::MachineStatus {
@@ -472,10 +524,13 @@ async fn run_websocket_tunnel_once(
         },
     )
     .await?;
-    println!(
+    eprintln!(
         "vvmux tunnel connected to {} (server {server_version})",
         runner.url
     );
+    if let Some(channel) = &runner.mobile {
+        channel.report(&serde_json::json!({"state": "connected", "mobile": mobile.is_some()}));
+    }
 
     // Control loop with the application heartbeat.
     let (leg_reports, mut report_receiver) = mpsc::channel::<ClientControl>(128);
@@ -500,6 +555,7 @@ async fn run_websocket_tunnel_once(
                             &mut seen_leg_ids,
                             &leg_reports,
                             runner,
+                            mobile,
                             frame,
                         ).await {
                             Ok(Some(reconnect_after)) => {
@@ -556,6 +612,9 @@ async fn run_websocket_tunnel_once(
     for handle in legs.into_values() {
         handle.abort();
     }
+    if let Some(channel) = &runner.mobile {
+        channel.report(&serde_json::json!({"state": "disconnected"}));
+    }
     Ok(outcome)
 }
 
@@ -565,6 +624,7 @@ async fn handle_server_frame<Si: FrameSink>(
     seen_leg_ids: &mut HashSet<u64>,
     leg_reports: &mpsc::Sender<ClientControl>,
     runner: &TunnelRunner,
+    mobile: Option<&Arc<Channel>>,
     frame: Frame,
 ) -> io::Result<Option<u64>> {
     match frame {
@@ -588,12 +648,18 @@ async fn handle_server_frame<Si: FrameSink>(
                 account,
                 ticket,
                 subprotocols,
+                rate,
             } => {
+                let is_mobile = kind == "mobile";
+                if rate.is_some() != is_mobile || (is_mobile && mobile.is_none()) {
+                    return Err(io::Error::other("mobile leg on a tunnel without them"));
+                }
                 open_leg(
                     legs,
                     seen_leg_ids,
                     leg_reports,
                     runner,
+                    mobile.zip(rate),
                     leg_id,
                     &kind,
                     &route,
@@ -671,6 +737,7 @@ fn open_leg(
     seen_leg_ids: &mut HashSet<u64>,
     leg_reports: &mpsc::Sender<ClientControl>,
     runner: &TunnelRunner,
+    mobile: Option<(&Arc<Channel>, u64)>,
     leg_id: u64,
     kind: &str,
     _route: &str,
@@ -704,6 +771,15 @@ fn open_leg(
     let kind = match kind {
         "vvws" => LegKind::Vvws,
         "vivid" => LegKind::Vivid,
+        "mobile"
+            if let Some((channel, rate)) = mobile.filter(|(_, rate)| *rate >= mobile::MIN_RATE) =>
+        {
+            LegKind::Mobile {
+                channel: Arc::clone(channel),
+                account: account.to_owned(),
+                rate,
+            }
+        }
         _ => {
             let _ = leg_reports.try_send(ClientControl::LegFailed {
                 leg_id,
@@ -771,10 +847,14 @@ fn open_leg(
     legs.insert(leg_id, handle);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LegKind {
     Vvws,
     Vivid,
+    Mobile {
+        channel: Arc<Channel>,
+        account: String,
+        rate: u64,
+    },
 }
 
 async fn run_leg(
@@ -789,6 +869,7 @@ async fn run_leg(
     let max_bytes = match kind {
         LegKind::Vvws => MAX_FRAME_BYTES,
         LegKind::Vivid => vivid::MAX_SOCKET_CHUNK,
+        LegKind::Mobile { .. } => mobile::MAX_MESSAGE_BYTES,
     };
     let offered = ["vvtun.leg.v2".to_owned()];
     let connected = connect_websocket(leg_url, &offered, max_bytes)
@@ -827,6 +908,11 @@ async fn run_leg(
                 .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
             vivid::serve_socket(sink, reader, broker, kind).await
         }
+        LegKind::Mobile {
+            channel,
+            account,
+            rate,
+        } => channel.open(&account, rate).serve(sink, reader).await,
     }
 }
 
@@ -947,29 +1033,36 @@ async fn connect_websocket_config(
             HeaderValue::from_str(&offered.join(", ")).map_err(io::Error::other)?,
         );
     }
-    let (socket, _response) =
-        client_async_tls_with_config(request, stream, Some(config), connector)
-            .await
-            .map_err(|error| match error {
-                tokio_tungstenite::tungstenite::Error::Http(response) => {
-                    let retry_after_seconds = response
-                        .headers()
-                        .get(RETRY_AFTER)
-                        .and_then(|value| parse_retry_after(value, SystemTime::now()));
-                    TunnelAttemptError {
-                        error: io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!(
-                                "WebSocket upgrade was rejected with HTTP {}",
-                                response.status()
-                            ),
+    let (socket, response) = client_async_tls_with_config(request, stream, Some(config), connector)
+        .await
+        .map_err(|error| match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                let retry_after_seconds = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| parse_retry_after(value, SystemTime::now()));
+                TunnelAttemptError {
+                    error: io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "WebSocket upgrade was rejected with HTTP {}",
+                            response.status()
                         ),
-                        retry_after_seconds,
-                    }
+                    ),
+                    retry_after_seconds,
                 }
-                other => io::Error::other(other).into(),
-            })?;
-    Ok(ConnectedTunnel { socket })
+            }
+            other => io::Error::other(other).into(),
+        })?;
+    let subprotocol = response
+        .headers()
+        .get(SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    Ok(ConnectedTunnel {
+        socket,
+        subprotocol,
+    })
 }
 
 fn parse_retry_after(value: &HeaderValue, now: SystemTime) -> Option<u64> {

@@ -9,6 +9,7 @@
 //! protocol one: the state machine, the input parser, the liveness and contention
 //! rules, and the byte-transparent Vivid relay are all untouched.
 
+use std::borrow::Cow;
 use std::io;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -26,7 +27,7 @@ pub(crate) enum Frame {
     Binary(Payload),
     Ping(Payload),
     Pong(Payload),
-    Close(Option<(u16, &'static str)>),
+    Close(Option<(u16, Cow<'static, str>)>),
 }
 
 /// The write half of a carrier.
@@ -56,7 +57,7 @@ impl From<Frame> for Message {
             Frame::Close(None) => Message::Close(None),
             Frame::Close(Some((code, reason))) => Message::Close(Some(CloseFrame {
                 code,
-                reason: reason.into(),
+                reason: reason.into_owned().into(),
             })),
         }
     }
@@ -136,7 +137,7 @@ impl FrameSink for TungsteniteSink {
                 tokio_tungstenite::tungstenite::Message::Close(Some(
                     tokio_tungstenite::tungstenite::protocol::CloseFrame {
                         code,
-                        reason: reason.into(),
+                        reason: reason.into_owned().into(),
                     },
                 ))
             }
@@ -195,7 +196,8 @@ mod tests {
 
     #[test]
     fn a_close_frame_carries_our_code_outward_and_no_peer_text_inward() {
-        let Message::Close(Some(frame)) = Message::from(Frame::Close(Some((1013, "too slow"))))
+        let Message::Close(Some(frame)) =
+            Message::from(Frame::Close(Some((1013, "too slow".into()))))
         else {
             panic!("close frame lost its payload")
         };

@@ -240,6 +240,28 @@ pub(crate) fn default_identity_path() -> io::Result<PathBuf> {
     auth_sibling("cloud-identity.json")
 }
 
+/// Reserve the identity at `path` for this process, until the returned file is dropped.
+///
+/// The lock is a file of its own, because on Windows a locked identity could not be read.
+pub(crate) fn lock(path: &Path) -> io::Result<File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let mut options = File::options();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(name)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "this machine is already connected by another `vvmux serve --connect`; stop that one \
+             first, or enroll a second identity and name it with --identity-file",
+        )),
+        Err(fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
 fn auth_sibling(name: &str) -> io::Result<PathBuf> {
     #[cfg(unix)]
     {

@@ -58,6 +58,21 @@ impl<'a> DetachedSession<'a> {
         Self { runtime, name }
     }
 
+    /// What clients call the instance of the session.
+    fn identity(&self) -> String {
+        let inspected = common::vvmux_command(self.runtime)
+            .args(["msg", "-t", self.name, "session-inspect"])
+            .output()
+            .unwrap();
+        assert!(
+            inspected.status.success(),
+            "session inspection failed: {}",
+            String::from_utf8_lossy(&inspected.stderr)
+        );
+        let session: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+        session["session_instance"].as_str().unwrap().to_owned()
+    }
+
     fn instance(&self) -> String {
         let listed = common::vvmux_command(self.runtime)
             .args(["list", "--json"])
@@ -195,21 +210,264 @@ fn enroll_identity(
     (machine_id, identity)
 }
 
-fn start_gateway(
+fn gateway_command(
     harness: &TunnelHarness,
     runtime: &std::path::Path,
     identity: &std::path::Path,
-) -> std::process::Child {
-    common::vvmux_command(runtime)
+) -> std::process::Command {
+    let mut command = common::vvmux_command(runtime);
+    command
         .args(["serve", "--connect"])
         .arg(harness.enroll_url())
         .arg("--identity-file")
         .arg(identity)
         .args(["--tunnel-heartbeat-ms", "250"])
         .args(["--tunnel-miss-limit", "3"])
-        .args(["--tunnel-handshake-timeout-ms", "250"])
-        .spawn()
-        .unwrap()
+        .args(["--tunnel-handshake-timeout-ms", "250"]);
+    command
+}
+
+fn start_gateway(
+    harness: &TunnelHarness,
+    runtime: &std::path::Path,
+    identity: &std::path::Path,
+) -> std::process::Child {
+    gateway_command(harness, runtime, identity).spawn().unwrap()
+}
+
+/// A gateway with the program that serves phones, which is this test.
+struct MobileGateway {
+    gateway: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    frames: tokio::sync::mpsc::UnboundedReceiver<(u8, u32, Vec<u8>)>,
+}
+
+impl MobileGateway {
+    fn start(mut command: std::process::Command) -> Self {
+        let mut gateway = command
+            .arg("--mobile-stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = gateway.stdin.take();
+        let mut output = gateway.stdout.take().unwrap();
+        let (sender, frames) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut header = [0_u8; 9];
+            while output.read_exact(&mut header).is_ok() {
+                let length = u32::from_be_bytes(header[..4].try_into().unwrap());
+                let mut payload = vec![0; length as usize];
+                output.read_exact(&mut payload).unwrap();
+                let stream = u32::from_be_bytes(header[5..].try_into().unwrap());
+                if sender.send((header[4], stream, payload)).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            gateway,
+            input,
+            frames,
+        }
+    }
+
+    async fn read(&mut self) -> (u8, u32, String) {
+        let (kind, stream, payload) = timeout(Duration::from_secs(10), self.frames.recv())
+            .await
+            .expect("the gateway sent no frame")
+            .expect("the gateway ended");
+        (kind, stream, String::from_utf8(payload).unwrap())
+    }
+
+    async fn read_json(&mut self, kind: u8, stream: u32) -> serde_json::Value {
+        let frame = self.read().await;
+        assert_eq!((frame.0, frame.1), (kind, stream), "{}", frame.2);
+        serde_json::from_str(&frame.2).unwrap()
+    }
+
+    fn write(&mut self, kind: u8, stream: u32, payload: &[u8]) {
+        let mut frame = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+        frame.push(kind);
+        frame.extend(stream.to_be_bytes());
+        frame.extend(payload);
+        self.input.as_mut().unwrap().write_all(&frame).unwrap();
+    }
+
+    /// Closes the input like a program that ends, which has to end the gateway as well.
+    async fn finish(mut self) {
+        drop(self.input.take());
+        for _ in 0..100 {
+            if let Some(status) = self.gateway.try_wait().unwrap() {
+                assert!(status.success(), "the gateway failed: {status}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.gateway.kill().unwrap();
+        self.gateway.wait().unwrap();
+        panic!("the gateway outlived the program that started it");
+    }
+}
+
+async fn machine_capabilities(harness: &TunnelHarness) -> Vec<String> {
+    let status = timeout(Duration::from_secs(10), harness.next_control())
+        .await
+        .expect("no machine_status");
+    let Some(ClientControl::MachineStatus { capabilities, .. }) = status else {
+        panic!("expected machine_status, got {status:?}");
+    };
+    capabilities
+}
+
+async fn leg_text(leg: &mut LegSocket) -> String {
+    let message = timeout(Duration::from_secs(10), leg.stream.next()).await;
+    match message.expect("the leg is silent") {
+        Some(Ok(axum::extract::ws::Message::Text(text))) => text.as_str().to_owned(),
+        other => panic!("expected a text, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phones_reach_the_program_that_serves_them() {
+    let runtime = short_runtime_directory();
+    let harness = TunnelHarness::start("test-code").await;
+    harness.set_mobile_enabled(true);
+    let (machine_id, identity) = enroll_identity(&harness, runtime.path());
+    let mut command = gateway_command(&harness, runtime.path(), &identity);
+    command.args(["--allow-account", "issuer#subject"]);
+    let mut gateway = MobileGateway::start(command);
+    assert_eq!(
+        gateway.read_json(1, 0).await,
+        serde_json::json!({
+            "state": "ready", "machine_id": machine_id, "origin": harness.enroll_url(),
+        })
+    );
+    assert!(
+        machine_capabilities(&harness)
+            .await
+            .iter()
+            .any(|name| name == "mobile-v1")
+    );
+    assert_eq!(
+        gateway.read_json(1, 0).await,
+        serde_json::json!({"state": "connected", "mobile": true})
+    );
+
+    // Two phones of one account are two streams.
+    let rate = 1024 * 1024;
+    let mut legs = Vec::new();
+    for (leg_id, stream) in [(1, 1), (2, 2)] {
+        harness.open_mobile_leg(leg_id, "issuer#subject", rate);
+        legs.push(harness.accept_leg(leg_id).await);
+        assert_eq!(
+            gateway.read_json(2, stream).await,
+            serde_json::json!({"account": "issuer#subject", "rate": rate})
+        );
+    }
+    gateway.write(3, 2, b"for the second");
+    gateway.write(3, 1, b"for the first");
+    assert_eq!(leg_text(&mut legs[0]).await, "for the first");
+    assert_eq!(leg_text(&mut legs[1]).await, "for the second");
+    for _ in 0..2 {
+        assert_eq!(gateway.read().await.0, 6);
+    }
+    let question = axum::extract::ws::Message::Text("question".into());
+    legs[1].sink.send(question).await.unwrap();
+    assert_eq!(gateway.read().await, (3, 2, "question".to_owned()));
+
+    // The program says how a stream ends, and the other one goes on.
+    gateway.write(5, 1, b"\x03\xf0refused");
+    let close = timeout(Duration::from_secs(10), legs[0].stream.next())
+        .await
+        .unwrap();
+    let Some(Ok(axum::extract::ws::Message::Close(Some(close)))) = close else {
+        panic!("expected a close, got {close:?}");
+    };
+    assert_eq!((close.code, close.reason.as_str()), (1008, "refused"));
+    assert_eq!(gateway.read().await, (5, 1, String::new()));
+    gateway.write(3, 2, b"still here");
+    assert_eq!(leg_text(&mut legs[1]).await, "still here");
+    assert_eq!(gateway.read().await.0, 6);
+
+    // An account that is not allowed, and a rate that is too low, reach nobody.
+    for (leg_id, account, rate, expected) in [
+        (3, "issuer#other", rate, "not_permitted"),
+        (4, "issuer#subject", 1000, "invalid_request"),
+    ] {
+        harness.open_mobile_leg(leg_id, account, rate);
+        let failed = timeout(Duration::from_secs(10), harness.next_control()).await;
+        assert!(
+            matches!(&failed, Ok(Some(ClientControl::LegFailed { leg_id: id, code }))
+                if *id == leg_id && code == expected),
+            "{failed:?}"
+        );
+    }
+
+    // The relay ends one of them, and then the tunnel.
+    harness.close_leg(2);
+    assert_eq!(gateway.read().await, (5, 2, String::new()));
+    harness.drop_control();
+    assert_eq!(
+        gateway.read_json(1, 0).await,
+        serde_json::json!({"state": "disconnected"})
+    );
+    gateway.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_without_mobile_streams_serves_browsers_as_before() {
+    let runtime = short_runtime_directory();
+    let harness = TunnelHarness::start("test-code").await;
+    let (_machine_id, identity) = enroll_identity(&harness, runtime.path());
+    let mut gateway = MobileGateway::start(gateway_command(&harness, runtime.path(), &identity));
+    gateway.read_json(1, 0).await;
+    assert!(
+        !machine_capabilities(&harness)
+            .await
+            .iter()
+            .any(|name| name == "mobile-v1")
+    );
+    assert_eq!(
+        gateway.read_json(1, 0).await,
+        serde_json::json!({"state": "connected", "mobile": false})
+    );
+    harness.open_leg(1, "vvws", Vec::new());
+    let mut leg = harness.accept_leg(1).await;
+    complete_leg_hello(&mut leg).await;
+
+    // A mobile leg that was not agreed on is a broken relay, and ends the tunnel.
+    harness.open_mobile_leg(2, "issuer#subject", 1024 * 1024);
+    assert_eq!(
+        gateway.read_json(1, 0).await,
+        serde_json::json!({"state": "disconnected"})
+    );
+    machine_capabilities(&harness).await;
+    gateway.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_gateway_uses_an_identity_at_a_time() {
+    let runtime = short_runtime_directory();
+    let harness = TunnelHarness::start("test-code").await;
+    let (_machine_id, identity) = enroll_identity(&harness, runtime.path());
+    let mut first = start_gateway(&harness, runtime.path(), &identity);
+    machine_capabilities(&harness).await;
+    let second = gateway_command(&harness, runtime.path(), &identity)
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+    let message = String::from_utf8_lossy(&second.stderr);
+    assert!(message.contains("already connected"), "{message}");
+    first.kill().unwrap();
+    first.wait().unwrap();
+
+    // The lock ends with its owner, also when that had no time to clean up.
+    let mut third = start_gateway(&harness, runtime.path(), &identity);
+    machine_capabilities(&harness).await;
+    third.kill().unwrap();
+    third.wait().unwrap();
 }
 
 /// Enroll a machine and start its gateway in connect mode.
@@ -459,12 +717,26 @@ async fn a_tunnel_leg_drives_a_real_session() {
     );
     assert_eq!(hello["vivid"]["wire_version"], "1.5");
 
+    // Another session may have taken the name that a client saw.
+    let attach = serde_json::json!({
+        "type": "attach", "request_id": 1, "name": session.name,
+        "display": {"columns": 80, "rows": 24, "cell_width": 9, "cell_height": 18},
+        "takeover": true, "vivid": false, "expected_instance": "an-earlier-run"
+    });
+    leg.sink
+        .send(axum::extract::ws::Message::Text(attach.to_string().into()))
+        .await
+        .unwrap();
+    let refusal: serde_json::Value = serde_json::from_str(&leg_text(&mut leg).await).unwrap();
+    assert_eq!(refusal["type"], "error");
+    assert_eq!(refusal["code"], "session_instance_changed");
+
     leg.sink
         .send(axum::extract::ws::Message::Text(
             serde_json::json!({
                 "type": "attach", "request_id": 1, "name": session.name,
                 "display": {"columns": 80, "rows": 24, "cell_width": 9, "cell_height": 18},
-                "takeover": true, "vivid": false
+                "takeover": true, "vivid": false, "expected_instance": session.identity()
             })
             .to_string()
             .into(),

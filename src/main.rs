@@ -248,6 +248,9 @@ enum Command {
         allow_accounts: Vec<String>,
         #[arg(long)]
         allow_kill: bool,
+        /// Serve phones through the program at standard input and output, and end with it.
+        #[arg(long, requires = "connect")]
+        mobile_stdio: bool,
         /// Hosted machine carrier. Auto uses WebSocket through the public TLS edge.
         #[arg(long, value_enum, default_value = "auto")]
         tunnel_carrier: gateway::tunnel::TunnelCarrier,
@@ -532,6 +535,7 @@ fn run(cli: Cli) -> io::Result<()> {
             acknowledge_content_visible_gateway,
             allow_accounts,
             allow_kill,
+            mobile_stdio,
             tunnel_carrier,
             identity_file,
             tunnel_heartbeat_ms,
@@ -563,6 +567,7 @@ fn run(cli: Cli) -> io::Result<()> {
                         acknowledge_content_visible_gateway,
                         allow_accounts,
                         allow_kill,
+                        mobile_stdio,
                         carrier: tunnel_carrier,
                         heartbeat: tunnel_heartbeat_ms.map(std::time::Duration::from_millis),
                         miss_limit: tunnel_miss_limit,

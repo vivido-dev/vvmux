@@ -62,7 +62,8 @@ On success, the server replies:
     "terminal-v1",
     "session-list-v1",
     "session-create-v1",
-    "vivid-bridge-v1"
+    "vivid-bridge-v1",
+    "attach-instance-v1"
   ],
   "vivid": {
     "endpoint":"/v1/vivid",
@@ -173,6 +174,10 @@ gateway connections — that share its tabs, layout, and input. An attach joins 
 `takeover` to true cleanly detaches every other client before admission. `session_occupied` is
 returned only when the session cannot admit another client: it is at its client limit, or it is
 attached to one pane directly.
+With the capability `attach-instance-v1`, an attach may also have `expected_instance`, the
+`session_instance` that the client saw. If another session has taken the name since, the attach fails
+with `session_instance_changed` and attaches to nothing. A gateway without the capability refuses the
+field like every other unknown one.
 `vivid` defaults to false for generic xterm.js clients. When true, `text_only` is false and the
 client must concurrently open the kind-0 Vivid WebSocket so the normal Vivid HELLO/WELCOME handshake
 can finish. Every such attachment receives non-timed images and raster canvases. Other media and

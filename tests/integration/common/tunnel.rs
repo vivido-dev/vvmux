@@ -123,6 +123,8 @@ struct HarnessState {
     hostname: Mutex<String>,
     /// Whether a control connection receives its initial challenge.
     challenge_enabled: AtomicBool,
+    /// Whether the control upgrade selects mobile streams when they are offered.
+    mobile_enabled: AtomicBool,
     /// Control upgrade attempts, including rejected ones.
     control_attempts: AtomicUsize,
     control_attempt_times: Mutex<Vec<Instant>>,
@@ -185,6 +187,10 @@ impl TunnelHarness {
         self.state
             .challenge_enabled
             .store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn set_mobile_enabled(&self, enabled: bool) {
+        self.state.mobile_enabled.store(enabled, Ordering::SeqCst);
     }
 
     pub fn control_attempts(&self) -> usize {
@@ -254,6 +260,26 @@ impl TunnelHarness {
             "subprotocols": subprotocols,
         }));
         ticket
+    }
+
+    /// The same for a phone that may receive `rate` bytes per second.
+    pub fn open_mobile_leg(&self, leg_id: u64, account: &str, rate: u64) {
+        let ticket = random_ticket();
+        self.state
+            .tickets
+            .lock()
+            .unwrap()
+            .insert(ticket.clone(), leg_id);
+        self.send_control(serde_json::json!({
+            "type": "open_leg",
+            "leg_id": leg_id,
+            "kind": "mobile",
+            "route": "test-route",
+            "account": account,
+            "ticket": ticket,
+            "subprotocols": [],
+            "rate": rate,
+        }));
     }
 
     /// Send `open_leg` with a ticket the leg endpoint will reject.
@@ -395,7 +421,12 @@ async fn control_upgrade(
         );
         return response;
     }
-    ws.protocols(["vvtun.v2"])
+    let known: &[&str] = if state.mobile_enabled.load(Ordering::SeqCst) {
+        &["vvtun.v2.mobile", "vvtun.v2"]
+    } else {
+        &["vvtun.v2"]
+    };
+    ws.protocols(known.iter().copied())
         .max_frame_size(64 * 1024)
         .max_message_size(64 * 1024)
         .on_upgrade(move |socket| control_session(state, socket))

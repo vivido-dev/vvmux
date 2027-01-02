@@ -20,6 +20,15 @@ pub(crate) struct SessionAdapter {
     overloaded: Arc<AtomicBool>,
 }
 
+/// How a remote terminal wants to join a session.
+pub(crate) struct Attachment {
+    pub(crate) takeover: bool,
+    pub(crate) display: DisplayMetrics,
+    pub(crate) vivid: bool,
+    /// The run of the session to join, or whichever has the name.
+    pub(crate) expected_instance: Option<String>,
+}
+
 pub(crate) struct QueuedServerMessage {
     message: Option<StoredMessage>,
     size: usize,
@@ -45,12 +54,10 @@ impl Drop for QueuedServerMessage {
 impl SessionAdapter {
     pub(crate) async fn connect(
         name: String,
-        takeover: bool,
-        display: DisplayMetrics,
-        vivid: bool,
+        attachment: Attachment,
         outbound_queue_bytes: usize,
     ) -> io::Result<(Self, String, bool)> {
-        Self::open(name, Some((takeover, display, vivid)), outbound_queue_bytes).await
+        Self::open(name, Some(attachment), outbound_queue_bytes).await
     }
 
     /// Open a session connection for automation only, without taking its attachment.
@@ -67,17 +74,24 @@ impl SessionAdapter {
 
     async fn open(
         name: String,
-        attach: Option<(bool, DisplayMetrics, bool)>,
+        attach: Option<Attachment>,
         outbound_queue_bytes: usize,
     ) -> io::Result<(Self, String, bool)> {
         // Whether media records are worth forwarding. An automation-only connection is never a
         // presenter, so it wants none of them.
-        let vivid = attach.is_some_and(|(_, _, vivid)| vivid);
+        let vivid = attach.as_ref().is_some_and(|attach| attach.vivid);
         let (mut reader, writer, session, text_only) = tokio::task::spawn_blocking(move || {
             let (mut reader, writer) = crate::server::connect(&name)?;
-            let Some((takeover, display, vivid)) = attach else {
+            let Some(Attachment {
+                takeover,
+                display,
+                vivid,
+                expected_instance,
+            }) = attach
+            else {
                 return Ok((reader, writer, name, false));
             };
+            crate::automation::check_instance(&mut reader, &writer, expected_instance.as_deref())?;
             writer
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

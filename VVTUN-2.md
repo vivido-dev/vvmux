@@ -64,9 +64,6 @@ authentication renewal, cancellation, or heartbeats. See PRIVATE-API.md for auth
 
 ## Mobile stream
 
-Status: specified, not implemented yet. Until both sides implement it, no peer offers or selects
-`vvtun.v2.mobile`, and everything above is the whole protocol.
-
 A phone app controls the sessions of a machine through one stream. It carries the commands and
 subscriptions of the [mobile contract](https://github.com/vivido-dev/vvmux_server/blob/HEAD/docs/mobile-architecture.md)
 (`gvmux.mobile.v1`), with the meaning, guards and results described there. Terminal and Vivid media

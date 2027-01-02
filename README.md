@@ -1164,6 +1164,14 @@ tunnel loss, because the hidden session daemon is fully detached from the gatewa
 metadata messages and owner-scoped operation IDs; uncertain creation results are queried, never
 automatically replayed. Existing local daemon protocols and enrollment identities are unchanged.
 
+The gateway writes its messages to standard error. One gateway at a time can use an identity, because
+the service keeps one tunnel per machine.
+
+**Phones.** [vvmux_server](https://github.com/vivido-dev/vvmux_server) also serves the apps for iOS and
+Android through the same tunnel: `vvmux_server up --connect https://vvmux.example
+--acknowledge-content-visible-gateway`. It starts this gateway with `--mobile-stdio`, so run only one of
+the two. [docs/mobile-stdio.md](docs/mobile-stdio.md) describes what they say to each other.
+
 ## Default keys
 
 The prefix is `Ctrl-b`.

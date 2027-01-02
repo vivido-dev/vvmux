@@ -40,6 +40,9 @@ pub(crate) enum ClientControl {
         takeover: bool,
         #[serde(default)]
         vivid: bool,
+        /// The run of the session that the client saw. Another one may have taken its name.
+        #[serde(default)]
+        expected_instance: Option<String>,
     },
     /// Open a session for automation without taking its terminal attachment.
     ///

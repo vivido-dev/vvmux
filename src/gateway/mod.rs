@@ -1,6 +1,7 @@
 pub(crate) mod auth;
 pub(crate) mod identity;
 mod metadata;
+mod mobile;
 mod protocol;
 mod session_adapter;
 mod transport;
@@ -32,7 +33,7 @@ use protocol::{
     ClientControl, MAX_FRAME_BYTES, MAX_INPUT_BYTES, SUBPROTOCOL, ServerControl, SessionInfo,
     VERSION, VividAccess, decode_control, encode_control,
 };
-use session_adapter::{QueuedServerMessage, SessionAdapter};
+use session_adapter::{Attachment, QueuedServerMessage, SessionAdapter};
 use transport::{Frame, FrameSink, FrameStream, Payload};
 
 #[cfg(not(windows))]
@@ -62,12 +63,15 @@ const CLIENT_PING_INTERVAL: Duration = Duration::from_secs(1);
 const CONTENTION_WINDOW: Duration = Duration::from_secs(30);
 /// Cap on remembered contended sessions, so refused attachments cannot grow the map without bound.
 const MAX_CONTENDED_SESSIONS: usize = 64;
+/// The code for an attach that names another run of the session, here and in the automation API.
+const INSTANCE_CHANGED: &str = "session_instance_changed";
 const STALLED_CLIENT: &str = "terminal client is too slow";
 const CAPABILITIES: &[&str] = &[
     "terminal-v1",
     "session-list-v1",
     "session-create-v1",
     "vivid-bridge-v1",
+    "attach-instance-v1",
 ];
 /// VVWS capabilities advertised on a tunnel leg (VVWS-1, D7).
 const TUNNEL_CAPABILITIES: &[&str] = &[
@@ -75,6 +79,7 @@ const TUNNEL_CAPABILITIES: &[&str] = &[
     "session-list-v1",
     "session-create-v1",
     "vivid-bridge-v1",
+    "attach-instance-v1",
     "tunnel-attached-v1",
 ];
 const TUNNEL_CAPABILITIES_KILL: &[&str] = &[
@@ -82,6 +87,7 @@ const TUNNEL_CAPABILITIES_KILL: &[&str] = &[
     "session-list-v1",
     "session-create-v1",
     "vivid-bridge-v1",
+    "attach-instance-v1",
     "tunnel-attached-v1",
     "session-kill-v1",
 ];
@@ -822,6 +828,7 @@ async fn handle_socket_message(
                     display,
                     takeover,
                     vivid,
+                    expected_instance,
                 } => {
                     // Scope first: a token that may never attach should be told that, rather than
                     // being told the connection state is wrong and left to discover the real
@@ -864,9 +871,12 @@ async fn handle_socket_message(
                         let requested = name.clone();
                         match SessionAdapter::connect(
                             name,
-                            takeover,
-                            display,
-                            vivid,
+                            Attachment {
+                                takeover,
+                                display,
+                                vivid,
+                                expected_instance,
+                            },
                             state.config.server.outbound_queue_bytes,
                         )
                         .await
@@ -956,6 +966,8 @@ async fn handle_socket_message(
                                     // out of reach.
                                     record_contention(&state.contended_sessions, &requested);
                                     "session_occupied"
+                                } else if error.to_string().starts_with(INSTANCE_CHANGED) {
+                                    INSTANCE_CHANGED
                                 } else if matches!(
                                     error.kind(),
                                     io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
@@ -1409,7 +1421,8 @@ async fn close_socket<Si: FrameSink>(
     code: u16,
     reason: &'static str,
 ) -> io::Result<()> {
-    sink.send_frame(Frame::Close(Some((code, reason)))).await
+    sink.send_frame(Frame::Close(Some((code, reason.into()))))
+        .await
 }
 
 /// Give up a bridge worker without blocking the runtime.
@@ -1518,7 +1531,7 @@ fn send_error(
 }
 
 fn close(writer: &ClientWriter, code: u16, reason: &'static str) -> io::Result<()> {
-    writer.send(Frame::Close(Some((code, reason))))
+    writer.send(Frame::Close(Some((code, reason.into()))))
 }
 
 fn offered_subprotocol(headers: &HeaderMap) -> bool {
