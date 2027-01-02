@@ -314,7 +314,7 @@ strings with `TextEncoder`, and send `resize` from the fit/resize handler. Title
 status, errors, and lifecycle events are handled from JSON text frames. vvmux does not serve HTML,
 JavaScript, or other client assets.
 
-The vvmux_server web frontend (`vvmux_server/web`) is the maintained browser coordinator: it owns
+The web frontend of the hosted vvmux service is the maintained browser coordinator: it owns
 the VVWS hello, the advertised Vivid WebSockets or WebTransport session, and attach/reattach. Over
 a public tunnel leg it uses the `auth: "tunnel"` form above; the loopback development path may use
 the bearer token form. Text-only clients send the same JSON hello and ignore the `vivid` block.

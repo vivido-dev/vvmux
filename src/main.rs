@@ -260,7 +260,7 @@ enum Command {
         #[arg(long, hide = true)]
         tunnel_handshake_timeout_ms: Option<u64>,
     },
-    /// Enroll this machine with a `vvmux_server` deployment.
+    /// Enroll this machine with a hosted vvmux service.
     #[cfg(feature = "server-capability")]
     Cloud {
         #[command(subcommand)]
@@ -292,10 +292,10 @@ enum Command {
 #[cfg(feature = "server-capability")]
 #[derive(Debug, Subcommand)]
 enum CloudCommand {
-    /// Register this machine with a `vvmux_server` deployment.
+    /// Register this machine with a hosted vvmux service.
     ///
     /// Generates an Ed25519 identity, submits the public key under a one-time
-    /// code from the deployment's website, and stores the private key in an
+    /// code from the service's website, and stores the private key in an
     /// owner-only file. The private key never leaves the machine.
     Enroll {
         /// The deployment's bare URL: a scheme and host, optionally with a port.

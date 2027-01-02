@@ -1130,7 +1130,7 @@ integration shape.
 ### Connect mode: serve from anywhere, without opening a port
 
 `vvmux serve --connect https://host --acknowledge-content-visible-gateway` opens no listener at
-all. The gateway authenticates to a vvmux_server deployment with an enrolled Ed25519 identity and
+all. The gateway authenticates to a hosted vvmux service with an enrolled Ed25519 identity and
 holds one outbound VVTUN/2 WebSocket control connection through HAProxy on public port 443;
 the gateway opens an outbound leg per browser socket, and
 the same VVWS/1 and Vivid loops run on the legs. This is how a machine behind NAT becomes reachable

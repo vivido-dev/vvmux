@@ -4,7 +4,7 @@
 > [VVTUN/2](VVTUN-2.md). No VVTUN/1 listener or fallback remains in this revision.
 
 VVTUN/1 is the public protocol by which a machine's `vvmux serve --connect` gateway reaches a
-vvmux_server deployment and stays reachable for browser attach, without opening any inbound port
+hosted vvmux service and stays reachable for browser attach, without opening any inbound port
 on the machine. The gateway dials out; the server never dials in.
 
 ## Transport and authentication
